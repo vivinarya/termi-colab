@@ -1,0 +1,75 @@
+# `colab-tui`
+
+A zero-browser Rust Terminal User Interface (`ratatui`) for turning Google Colab into a customizable remote GPU workstation with live hardware/billing telemetry, TOML-driven workflows, and guarded OpenAI-compatible LLM agent streaming.
+
+## Features
+
+- **Style:** Customizable accent color (default `#1793D1` cyan) on a dark terminal canvas with `j`/`k`/`g`/`G`/`/`/`q` navigation.
+- **Persistent Telemetry Top Bar & `[F4] Metrics`:** Live Compute Unit (CU) balance, burn rate (`CU/hr`), estimated remaining runtime, GPU utilization/VRAM/temperature/power (`nvidia-smi`), VM RAM/CPU load, and orphan session detection across your account.
+- **`[F1] Workstation`:** Provision and switch between `CPU`, `T4` (16 GB), `L4` (24 GB), `A100` (80 GB), and `G4` Blackwell (96 GB) with optional `--high-mem`; execute `.py`/`.sh` scripts; open interactive `colab ssh`; mount Google Drive; upload/download files; and forward ports (`8000`, `11434`, `8888`, `6006`, or custom) strictly over `127.0.0.1`.
+- **`[F2] Custom Workflows`:** Generic TOML-driven workflow runner loading presets from `./workspaces/` or `~/.config/colab-tui/workspaces/` with parameterized option cycling, live JSONL progress/latency/accuracy telemetry, and optional automatic `colab stop` on completion.
+- **`[F3] Custom LLM Agents`:** Generic TOML-driven OpenAI-compatible SSE streaming client with configurable turn budgets, structured JSON output validation, `<external_data>` XML prompt-injection delimiters, and an interactive `[y]/[n]` manual-approval modal for outgoing actions.
+- **Compute-Unit Protection:** Configurable idle auto-shutdown watchdog (default 15 minutes) plus guaranteed `colab stop` on `q`, `Ctrl+C`, panic hook, or workflow completion.
+
+## Prerequisites & Installation
+
+1. **Rust toolchain (`1.85+` / Edition `2024`):**
+
+   ```bash
+   cargo --version
+   ```
+
+2. **Google Colab CLI (`google-colab-cli`):**
+
+   ```bash
+   uv tool install google-colab-cli
+   colab usage
+   ```
+
+3. **Build & Run `colab-tui`:**
+
+   ```bash
+   cargo build --release
+   cargo run --release
+   ```
+
+## Customization
+
+1. **Global Config (`colab-tui.toml`):** Copy [colab-tui.example.toml](colab-tui.example.toml) to `colab-tui.toml` in your working directory to customize `theme_accent`, `default_gpu`, `high_mem`, `idle_timeout_mins`, `default_port_forwards`, `workspace_dirs`, `allowed_https_hosts`, and `colab_bin`.
+2. **Custom `[F2]` Workflows:** Copy [examples/workflow.example.toml](examples/workflow.example.toml) into `./workspaces/<name>/workflow.toml`.
+3. **Custom `[F3]` LLM Agents:** Copy [examples/agents.example.toml](examples/agents.example.toml) into `./workspaces/agents/<name>.toml`.
+
+## Keybindings
+
+| Scope | Key | Action |
+| :--- | :--- | :--- |
+| Global | `F1`–`F4` / `1`–`4` / `Tab` | Switch views (`Workstation`, `Workflows`, `Agents`, `Metrics`) |
+| Global | `r` | Refresh `colab usage`, `sessions`, GPU & VM telemetry |
+| Global | `/` | Filter live logs (`Esc` to cancel) |
+| Global | `q` / `Ctrl+C` | Close SSH tunnels, stop active Colab session, and quit |
+| `[F1]` | `j` / `k`, `h` | Select GPU tier, toggle `--high-mem` |
+| `[F1]` | `p` / `x` | Provision selected GPU / Stop active session |
+| `[F1]` | `s` / `m` | Open interactive `colab ssh` / Mount Google Drive (`/content/drive`) |
+| `[F1]` | `e` / `u` / `d` | Run local `.py`/`.sh` / Upload file / Download file |
+| `[F1]` | `f` / `t` | Toggle default port forward / Forward custom `127.0.0.1:<port>` |
+| `[F2]` | `j` / `k`, `n` / `N`, `h` / `l` | Select workflow, switch parameter group, cycle option value |
+| `[F2]` | `Enter` / `x` | Launch workflow / Stop active session |
+| `[F3]` | `j` / `k`, `i`, `b` | Select agent, enter prompt, provision burst GPU |
+| `[F3]` | `y` / `n` | Approve or reject pending outgoing action |
+| `[F4]` | `j` / `k`, `K` | Select session, kill selected orphan session |
+
+## Security & Compute-Unit Guarantees
+
+- **Zero Shell Interpolation:** All `colab` and `ssh` commands execute with strict argument arrays (`tokio::process::Command::args([...])`) and validated session names/paths.
+- **Loopback-Only Tunnels:** SSH port forwards bind strictly to `127.0.0.1` with `kill_on_drop(true)`.
+- **SSRF & Secret Hygiene:** Plain `http://` is restricted to loopback hosts; HTTPS requires explicit `allowed_https_hosts`; tokens (`GITHUB_TOKEN`, OAuth, `Bearer`) are loaded from env vars and redacted in `tracing` logs.
+
+## Development Gates
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo audit
+cargo deny check
+```
