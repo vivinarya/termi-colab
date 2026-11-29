@@ -130,10 +130,10 @@ mod tests {
 
     #[test]
     fn parse_structured_output_validates_json_and_rejects_freeform() {
-        let ok_json = r#"{"reply":"Found 2 PRs.","next_agent":"open_prs","proposed_action":null}"#;
+        let ok_json = r#"{"reply":"Found 2 PRs.","next_agent":"reviewer","proposed_action":null}"#;
         let parsed = parse_structured_output(ok_json).expect("valid json");
         assert_eq!(parsed.reply, "Found 2 PRs.");
-        assert_eq!(parsed.next_agent.as_deref(), Some("open_prs"));
+        assert_eq!(parsed.next_agent.as_deref(), Some("reviewer"));
 
         assert!(parse_structured_output("just plain text without json").is_err());
     }

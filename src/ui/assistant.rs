@@ -26,12 +26,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
 fn render_agent_sidebar(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let Some(ws) = state.agent_workspaces.first() else {
         let block = Block::default()
-            .title("[F3] Custom LLM Agents")
+            .title("[F3] Agents ([a] Add from Doc)")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(accent));
         frame.render_widget(
-            Paragraph::new(" Copy examples/agents.example.toml into ./workspaces/agents/")
-                .block(block),
+            Paragraph::new(
+                " No agents loaded yet.\n\n Press [a] to create an agent from a .md/.txt\n document or inline prompt:\n   id|doc_path_or_prompt|approval(y/n)\n\n Or add TOMLs to ~/.config/colab-tui/workspaces/agents/",
+            )
+            .block(block),
             area,
         );
         return;
@@ -78,8 +80,9 @@ fn render_agent_sidebar(frame: &mut Frame, area: Rect, state: &AppState, accent:
             " Turns: {}/{}",
             state.agent_turn_budget.used_turns, state.agent_turn_budget.max_turns
         )),
-        Line::from(" [i] Prompt  [b] Burst GPU"),
-        Line::from(" [j/k] Agent [y/n] Approval"),
+        Line::from(" [a] Add Agent  [D] Delete"),
+        Line::from(" [i] Prompt     [b] Burst GPU"),
+        Line::from(" [y/n] Approval [j/k] Select"),
     ];
     let info_block = Block::default()
         .title("Endpoint & Guardrails")

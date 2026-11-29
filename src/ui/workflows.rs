@@ -26,9 +26,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
 
 fn render_workflow_list(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let items: Vec<ListItem> = if state.workflows.is_empty() {
-        vec![ListItem::new(
-            " No workflows found in ./workspaces/ or ~/.config/colab-tui/workspaces/",
-        )]
+        vec![
+            ListItem::new(" No custom workflows yet."),
+            ListItem::new(" Press [a] to create one in-TUI,"),
+            ListItem::new(" or copy examples/workflow.example.toml."),
+        ]
     } else {
         state
             .workflows
@@ -51,7 +53,7 @@ fn render_workflow_list(frame: &mut Frame, area: Rect, state: &AppState, accent:
     };
 
     let block = Block::default()
-        .title("[F2] Custom Workflows ([j/k] Select, [Enter] Launch)")
+        .title("[F2] Workflows ([a] Add, [Enter] Launch)")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(accent));
     frame.render_widget(List::new(items).block(block), area);

@@ -1,0 +1,56 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="colab-tui"
+    Manufacturer="vivinarya"
+    Version="0.1.0.0"
+    UpgradeCode="C7B4F6B2-6C5A-4E7A-9E6D-3E2B1A0F9C41"
+    Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of colab-tui is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="colab-tui">
+          <Component Id="MainExecutable" Guid="A3D9E1C4-5B2F-4F8B-8C1A-9D4E7F2A6B10">
+            <File Id="ColabTuiExe" Source="target\release\colab-tui.exe" KeyPath="yes" />
+            <Environment
+              Id="UserPathEnv"
+              Name="PATH"
+              Value="[INSTALLFOLDER]"
+              Permanent="no"
+              Part="last"
+              Action="set"
+              System="no" />
+          </Component>
+          <Component Id="ExampleConfig" Guid="D8E2A4F1-7C3B-4A9E-B2D5-1F6C8E3A9B22">
+            <File Id="ExampleToml" Source="colab-tui.example.toml" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="F1C8B3E2-4D9A-4C6F-A1B2-8E3D5F7C9A01">
+        <Shortcut
+          Id="StartMenuColabTui"
+          Name="colab-tui"
+          Description="Arch-style Google Colab GPU TUI"
+          Target="[INSTALLFOLDER]colab-tui.exe"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\vivinarya\colab-tui"
+          Name="installed"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="colab-tui" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="ExampleConfig" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

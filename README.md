@@ -1,4 +1,4 @@
-# `colab-tui`
+# `termi-colab`
 
 A zero-browser Rust Terminal User Interface (`ratatui`) for turning Google Colab into a customizable remote GPU workstation with live hardware/billing telemetry, TOML-driven workflows, and guarded OpenAI-compatible LLM agent streaming.
 
@@ -7,8 +7,9 @@ A zero-browser Rust Terminal User Interface (`ratatui`) for turning Google Colab
 - **Style:** Customizable accent color (default `#1793D1` cyan) on a dark terminal canvas with `j`/`k`/`g`/`G`/`/`/`q` navigation.
 - **Persistent Telemetry Top Bar & `[F4] Metrics`:** Live Compute Unit (CU) balance, burn rate (`CU/hr`), estimated remaining runtime, GPU utilization/VRAM/temperature/power (`nvidia-smi`), VM RAM/CPU load, and orphan session detection across your account.
 - **`[F1] Workstation`:** Provision and switch between `CPU`, `T4` (16 GB), `L4` (24 GB), `A100` (80 GB), and `G4` Blackwell (96 GB) with optional `--high-mem`; execute `.py`/`.sh` scripts; open interactive `colab ssh`; mount Google Drive; upload/download files; and forward ports (`8000`, `11434`, `8888`, `6006`, or custom) strictly over `127.0.0.1`.
-- **`[F2] Custom Workflows`:** Generic TOML-driven workflow runner loading presets from `./workspaces/` or `~/.config/colab-tui/workspaces/` with parameterized option cycling, live JSONL progress/latency/accuracy telemetry, and optional automatic `colab stop` on completion.
-- **`[F3] Custom LLM Agents`:** Generic TOML-driven OpenAI-compatible SSE streaming client with configurable turn budgets, structured JSON output validation, `<external_data>` XML prompt-injection delimiters, and an interactive `[y]/[n]` manual-approval modal for outgoing actions.
+- **`[F2] Custom Workflows`:** Generic TOML-driven workflow runner loading presets from `./workspaces/` or `~/.config/colab-tui/workspaces/`, plus an in-TUI `[a]` creator (`id|gpu|local_script|auto_stop y/n`), live JSONL progress telemetry, and optional automatic `colab stop` on completion.
+- **`[F3] Custom LLM Agents`:** Generic OpenAI-compatible SSE streaming client where you can create your own agents directly in-TUI (`[a]`) from any `.md`/`.txt` instruction document (`id|doc_path_or_prompt|approval y/n`), with configurable turn budgets, structured JSON validation, `<external_data>` XML delimiters, and a `[y]/[n]` manual-approval modal.
+- **`[F5] Settings & Google Auth`:** Interactive one-keystroke Google OAuth login (`[l]`), `google-colab-cli` installer (`[I]`), and persistent theme/GPU/idle-timeout preferences saved to `~/.config/colab-tui/config.toml` (`[w]`).
 - **Compute-Unit Protection:** Configurable idle auto-shutdown watchdog (default 15 minutes) plus guaranteed `colab stop` on `q`, `Ctrl+C`, panic hook, or workflow completion.
 
 ## Prerequisites & Installation
@@ -26,7 +27,21 @@ A zero-browser Rust Terminal User Interface (`ratatui`) for turning Google Colab
    colab usage
    ```
 
-3. **Build & Run `colab-tui`:**
+3. **Install on Windows (Clickable Shortcut + `PATH` + Uninstaller):**
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/install.ps1
+   ```
+
+   This builds the optimized release binary, installs `colab-tui.exe` to `%LOCALAPPDATA%\Programs\colab-tui\`, adds it to your User `PATH`, creates clickable **Desktop** and **Start Menu** shortcuts (launching inside Windows Terminal if installed), initializes `~/.config/colab-tui/config.toml`, and registers an entry in Windows **Installed Apps**.
+
+   To uninstall cleanly:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/uninstall.ps1
+   ```
+
+4. **Build & Run Manually:**
 
    ```bash
    cargo build --release
@@ -43,7 +58,7 @@ A zero-browser Rust Terminal User Interface (`ratatui`) for turning Google Colab
 
 | Scope | Key | Action |
 | :--- | :--- | :--- |
-| Global | `F1`–`F4` / `1`–`4` / `Tab` | Switch views (`Workstation`, `Workflows`, `Agents`, `Metrics`) |
+| Global | `F1`–`F5` / `1`–`5` / `Tab` | Switch views (`Workstation`, `Workflows`, `Agents`, `Metrics`, `Settings`) |
 | Global | `r` | Refresh `colab usage`, `sessions`, GPU & VM telemetry |
 | Global | `/` | Filter live logs (`Esc` to cancel) |
 | Global | `q` / `Ctrl+C` | Close SSH tunnels, stop active Colab session, and quit |
@@ -53,10 +68,12 @@ A zero-browser Rust Terminal User Interface (`ratatui`) for turning Google Colab
 | `[F1]` | `e` / `u` / `d` | Run local `.py`/`.sh` / Upload file / Download file |
 | `[F1]` | `f` / `t` | Toggle default port forward / Forward custom `127.0.0.1:<port>` |
 | `[F2]` | `j` / `k`, `n` / `N`, `h` / `l` | Select workflow, switch parameter group, cycle option value |
-| `[F2]` | `Enter` / `x` | Launch workflow / Stop active session |
-| `[F3]` | `j` / `k`, `i`, `b` | Select agent, enter prompt, provision burst GPU |
+| `[F2]` | `a` / `Enter` / `x` | Add custom workflow / Launch workflow / Stop active session |
+| `[F3]` | `a` / `D` / `i` / `b` | Add agent from `.md`/`.txt` doc / Delete custom agent / Prompt / Burst GPU |
 | `[F3]` | `y` / `n` | Approve or reject pending outgoing action |
 | `[F4]` | `j` / `k`, `K` | Select session, kill selected orphan session |
+| `[F5]` | `j` / `k`, `Left` / `Right` | Select setting, cycle theme accent / GPU / high-mem / idle timeout |
+| `[F5]` | `l` / `I` / `w` | Google OAuth Login / Install `google-colab-cli` / Save config |
 
 ## Security & Compute-Unit Guarantees
 

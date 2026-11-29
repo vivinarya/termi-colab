@@ -30,6 +30,16 @@ pub enum WorkflowError {
         source: toml::de::Error,
     },
 
+    #[error("failed to serialize workflow manifest: {0}")]
+    SerializeFailed(#[from] toml::ser::Error),
+
+    #[error("failed to write workflow manifest '{path}': {source}")]
+    WriteFailed {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("invalid workflow manifest: {0}")]
     InvalidManifest(String),
 
@@ -204,6 +214,26 @@ pub fn build_runner_args(
     Ok(out)
 }
 
+/// Validates and persists a custom workflow to `<workspace_root>/<id>/workflow.toml`.
+pub fn save_custom_workflow(
+    workspace_root: &Path,
+    manifest: &WorkflowManifest,
+) -> Result<PathBuf, WorkflowError> {
+    manifest.validate()?;
+    let target_dir = workspace_root.join(&manifest.id);
+    fs::create_dir_all(&target_dir).map_err(|source| WorkflowError::WriteFailed {
+        path: target_dir.display().to_string(),
+        source,
+    })?;
+    let target_file = target_dir.join("workflow.toml");
+    let body = toml::to_string_pretty(manifest)?;
+    fs::write(&target_file, body).map_err(|source| WorkflowError::WriteFailed {
+        path: target_file.display().to_string(),
+        source,
+    })?;
+    Ok(target_file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +285,32 @@ mod tests {
         let manifest: WorkflowManifest = toml::from_str(&raw).expect("valid toml");
         let args = build_runner_args(&manifest, &[1, 2]).expect("args");
         assert_eq!(args, vec!["--mode", "full", "--batch-size", "32"]);
+    }
+
+    #[test]
+    fn save_custom_workflow_round_trips_through_discovery() {
+        let dir = std::env::temp_dir().join("colab_tui_wf_save_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let manifest = WorkflowManifest {
+            id: "my-custom-job".to_owned(),
+            name: "My Custom Job".to_owned(),
+            description: "User-defined job".to_owned(),
+            gpu: GpuTier::T4,
+            high_mem: false,
+            mount_drive: false,
+            auto_stop_on_complete: true,
+            local_script: PathBuf::from("scripts/job.py"),
+            remote_script: "/content/job.py".to_owned(),
+            runner_args_template: Vec::new(),
+            servers: Vec::new(),
+            options: Vec::new(),
+        };
+        let saved = save_custom_workflow(&dir, &manifest).expect("save workflow");
+        assert!(saved.is_file());
+
+        let discovered = discover_workflows(std::slice::from_ref(&dir));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "my-custom-job");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -25,6 +25,16 @@ pub enum ConfigError {
         source: toml::de::Error,
     },
 
+    #[error("failed to serialize TOML config: {0}")]
+    SerializeFailed(#[from] toml::ser::Error),
+
+    #[error("failed to write config file '{path}': {source}")]
+    WriteFailed {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("invalid theme_accent '{0}': expected #RRGGBB hex color")]
     InvalidThemeAccent(String),
 
@@ -116,11 +126,76 @@ impl AppConfig {
         Ok(cfg)
     }
 
-    /// Loads `./colab-tui.toml` if present, otherwise returns validated defaults.
+    /// Returns ordered candidate paths searched by `load_default()`.
+    pub fn default_search_paths() -> Vec<PathBuf> {
+        let mut paths = vec![PathBuf::from("colab-tui.toml")];
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            paths.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("colab-tui")
+                    .join("config.toml"),
+            );
+        }
+        if cfg!(windows)
+            && let Some(appdata) = std::env::var_os("APPDATA")
+        {
+            paths.push(PathBuf::from(appdata).join("colab-tui").join("config.toml"));
+        }
+        paths
+    }
+
+    /// Returns the primary user config file path (`~/.config/colab-tui/config.toml`).
+    pub fn user_config_path() -> PathBuf {
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("colab-tui")
+                .join("config.toml");
+        }
+        PathBuf::from("colab-tui.toml")
+    }
+
+    /// Returns the expanded primary workspace directory for saving custom workflows and agents.
+    pub fn primary_workspace_dir(&self) -> PathBuf {
+        let raw = self
+            .workspace_dirs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("./workspaces"));
+        let s = raw.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
+            && let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        {
+            return PathBuf::from(home).join(rest);
+        }
+        raw
+    }
+
+    /// Validates and writes this configuration as pretty TOML to `path`.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
+                path: path.display().to_string(),
+                source,
+            })?;
+        }
+        let body = toml::to_string_pretty(self)?;
+        fs::write(path, body).map_err(|source| ConfigError::WriteFailed {
+            path: path.display().to_string(),
+            source,
+        })
+    }
+
+    /// Loads `./colab-tui.toml` or user config if present, otherwise returns validated defaults.
     pub fn load_default() -> Result<Self, ConfigError> {
-        let local = Path::new("colab-tui.toml");
-        if local.is_file() {
-            return Self::load_from_path(local);
+        for candidate in Self::default_search_paths() {
+            if candidate.is_file() {
+                return Self::load_from_path(&candidate);
+            }
         }
         let cfg = Self::default();
         cfg.validate()?;
@@ -253,5 +328,29 @@ mod tests {
     fn resolve_colab_binary_returns_existing_or_default_name() {
         let resolved = resolve_colab_binary(None);
         assert!(!resolved.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn default_config_search_paths_include_local_and_user_config() {
+        let paths = AppConfig::default_search_paths();
+        assert_eq!(paths.first(), Some(&PathBuf::from("colab-tui.toml")));
+        assert!(paths.iter().any(|p| p.ends_with("config.toml")));
+    }
+
+    #[test]
+    fn config_save_and_reload_round_trip() {
+        let dir = std::env::temp_dir().join("colab_tui_cfg_test");
+        let path = dir.join("config.toml");
+        let cfg = AppConfig {
+            theme_accent: "#3FB950".to_owned(),
+            idle_timeout_mins: 30,
+            ..AppConfig::default()
+        };
+        cfg.save_to_path(&path).expect("save should succeed");
+
+        let reloaded = AppConfig::load_from_path(&path).expect("reload should succeed");
+        assert_eq!(reloaded.theme_accent, "#3FB950");
+        assert_eq!(reloaded.idle_timeout_mins, 30);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

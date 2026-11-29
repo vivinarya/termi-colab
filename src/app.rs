@@ -5,11 +5,11 @@ use std::time::Instant;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use crate::assistant::guardrails::{ApprovalGate, ProposedExternalAction, TurnBudget};
-use crate::assistant::{AgentWorkspaceManifest, discover_agent_workspaces};
+use crate::assistant::{AgentProfile, AgentWorkspaceManifest, discover_agent_workspaces};
 use crate::colab::parser::{
     GpuMetrics, SessionInfo, UsageTelemetry, VmStats, detect_orphan_sessions,
 };
-use crate::config::{AppConfig, GpuTier};
+use crate::config::{AppConfig, GpuTier, resolve_colab_binary};
 use crate::security::redact_secrets;
 use crate::watchdog::IdleWatchdog;
 use crate::workflows::progress::{ProgressTracker, WorkflowProgressEvent, parse_progress_line};
@@ -24,6 +24,7 @@ pub enum ActiveView {
     Workflows,
     Assistant,
     Metrics,
+    Settings,
 }
 
 impl ActiveView {
@@ -32,7 +33,8 @@ impl ActiveView {
             Self::Workstation => Self::Workflows,
             Self::Workflows => Self::Assistant,
             Self::Assistant => Self::Metrics,
-            Self::Metrics => Self::Workstation,
+            Self::Metrics => Self::Settings,
+            Self::Settings => Self::Workstation,
         }
     }
 }
@@ -47,6 +49,8 @@ pub enum InputMode {
     DownloadRemotePath,
     CustomTunnelPort,
     AgentPrompt,
+    CreateWorkflow,
+    CreateAgent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +102,18 @@ pub enum AppCommand {
         system_prompt: String,
         user_prompt: String,
     },
+    GoogleAuthLogin,
+    InstallColabCli,
+    SaveUserConfig(AppConfig),
+    CreateCustomWorkflow(WorkflowManifest),
+    CreateCustomAgent {
+        profile: AgentProfile,
+        model: String,
+        endpoint_url: String,
+    },
+    DeleteCustomAgent {
+        agent_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +126,8 @@ pub enum AppEvent {
     SessionStopped(String),
     TunnelsUpdated(Vec<u16>),
     WorkflowProgress(WorkflowProgressEvent),
+    WorkflowsReloaded(Vec<WorkflowManifest>),
+    AgentsReloaded(Vec<AgentWorkspaceManifest>),
     AgentToken(String),
     AgentStreamDone,
     AgentProposedAction(ProposedExternalAction),
@@ -144,6 +162,8 @@ pub struct AppState {
     pub agent_turn_budget: TurnBudget,
     pub agent_transcript: Vec<String>,
     pub approval_gate: ApprovalGate,
+    pub selected_setting_idx: usize,
+    pub colab_cli_display: String,
     pub logs: Vec<String>,
     pub log_filter: String,
     pub log_scroll: usize,
@@ -171,6 +191,9 @@ impl AppState {
         let agent_workspaces =
             discover_agent_workspaces(&config.workspace_dirs, &config.allowed_https_hosts);
         let max_turns = agent_workspaces.first().map_or(6, |ws| ws.max_turns);
+        let colab_cli_display = resolve_colab_binary(config.colab_bin.as_deref())
+            .display()
+            .to_string();
         Self {
             config,
             active_view: ActiveView::Workstation,
@@ -203,6 +226,8 @@ impl AppState {
             agent_turn_budget: TurnBudget::new(max_turns),
             agent_transcript: Vec::new(),
             approval_gate: ApprovalGate::Idle,
+            selected_setting_idx: 0,
+            colab_cli_display,
             logs: Vec::new(),
             log_filter: String::new(),
             log_scroll: 0,
@@ -368,11 +393,84 @@ impl AppState {
                     endpoint_url: ws.endpoint_url.clone(),
                     model: ws.model.clone(),
                     agent_id: agent.id.clone(),
-                    system_prompt: agent.system_prompt.clone(),
+                    system_prompt: agent.resolve_system_prompt(),
                     user_prompt: value,
                 }]
             }
+            InputMode::CreateWorkflow => self.parse_create_workflow_input(&value),
+            InputMode::CreateAgent => self.parse_create_agent_input(&value),
         }
+    }
+
+    fn parse_create_workflow_input(&mut self, value: &str) -> Vec<AppCommand> {
+        let parts: Vec<&str> = value.split('|').map(str::trim).collect();
+        if parts.len() < 3 {
+            self.status_banner = "Expected: id|gpu|local_script|auto_stop(y/n)".to_owned();
+            return Vec::new();
+        }
+        let gpu = match parts[1].to_ascii_lowercase().as_str() {
+            "cpu" => GpuTier::Cpu,
+            "l4" => GpuTier::L4,
+            "a100" => GpuTier::A100,
+            "g4" => GpuTier::G4,
+            _ => GpuTier::T4,
+        };
+        let auto_stop = parts
+            .get(3)
+            .is_none_or(|v| !v.eq_ignore_ascii_case("n") && !v.eq_ignore_ascii_case("false"));
+        let id = parts[0].to_owned();
+        let filename = std::path::Path::new(parts[2])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workflow.py");
+        vec![AppCommand::CreateCustomWorkflow(WorkflowManifest {
+            id: id.clone(),
+            name: id,
+            description: "User custom workflow".to_owned(),
+            gpu,
+            high_mem: false,
+            mount_drive: false,
+            auto_stop_on_complete: auto_stop,
+            local_script: std::path::PathBuf::from(parts[2]),
+            remote_script: format!("/content/{filename}"),
+            runner_args_template: Vec::new(),
+            servers: Vec::new(),
+            options: Vec::new(),
+        })]
+    }
+
+    fn parse_create_agent_input(&mut self, value: &str) -> Vec<AppCommand> {
+        let parts: Vec<&str> = value.split('|').map(str::trim).collect();
+        if parts.len() < 2 {
+            self.status_banner = "Expected: id|doc_path_or_prompt|approval(y/n)".to_owned();
+            return Vec::new();
+        }
+        let id = parts[0].to_owned();
+        let spec = parts[1];
+        let approval = parts
+            .get(2)
+            .is_some_and(|v| v.eq_ignore_ascii_case("y") || v.eq_ignore_ascii_case("true"));
+        let looks_like_doc = spec.ends_with(".md")
+            || spec.ends_with(".txt")
+            || spec.contains('/')
+            || spec.contains('\\');
+        let (system_prompt, prompt_doc) = if looks_like_doc {
+            (String::new(), Some(std::path::PathBuf::from(spec)))
+        } else {
+            (spec.to_owned(), None)
+        };
+        let profile = AgentProfile {
+            id: id.clone(),
+            name: id,
+            system_prompt,
+            prompt_doc,
+            requires_manual_approval: approval,
+        };
+        vec![AppCommand::CreateCustomAgent {
+            profile,
+            model: "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ".to_owned(),
+            endpoint_url: "http://127.0.0.1:8000/v1/chat/completions".to_owned(),
+        }]
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
@@ -391,6 +489,10 @@ impl AppState {
             }
             KeyCode::F(4) | KeyCode::Char('4') => {
                 self.active_view = ActiveView::Metrics;
+                Vec::new()
+            }
+            KeyCode::F(5) | KeyCode::Char('5') => {
+                self.active_view = ActiveView::Settings;
                 Vec::new()
             }
             KeyCode::Tab => {
@@ -519,6 +621,10 @@ impl AppState {
                     }]
                 })
                 .unwrap_or_default(),
+            (ActiveView::Workflows, KeyCode::Char('a')) => {
+                self.input_mode = InputMode::CreateWorkflow;
+                Vec::new()
+            }
             (ActiveView::Workflows, KeyCode::Char('x')) => self
                 .active_session
                 .clone()
@@ -527,6 +633,20 @@ impl AppState {
                         AppCommand::CloseAllTunnels,
                         AppCommand::StopSession { session },
                     ]
+                })
+                .unwrap_or_default(),
+            (ActiveView::Assistant, KeyCode::Char('a')) => {
+                self.input_mode = InputMode::CreateAgent;
+                Vec::new()
+            }
+            (ActiveView::Assistant, KeyCode::Char('D')) => self
+                .agent_workspaces
+                .first()
+                .and_then(|ws| ws.agents.get(self.selected_agent_idx))
+                .map(|a| {
+                    vec![AppCommand::DeleteCustomAgent {
+                        agent_id: a.id.clone(),
+                    }]
                 })
                 .unwrap_or_default(),
             (ActiveView::Assistant, KeyCode::Char('i')) => {
@@ -558,7 +678,73 @@ impl AppState {
                     .push("[REJECTED]: Outgoing action cancelled.".to_owned());
                 Vec::new()
             }
+            (ActiveView::Settings, KeyCode::Right | KeyCode::Char(' ')) => {
+                self.cycle_setting(true);
+                Vec::new()
+            }
+            (ActiveView::Settings, KeyCode::Char('h') | KeyCode::Left) => {
+                self.cycle_setting(false);
+                Vec::new()
+            }
+            (ActiveView::Settings, KeyCode::Char('l')) => vec![AppCommand::GoogleAuthLogin],
+            (ActiveView::Settings, KeyCode::Char('I')) => vec![AppCommand::InstallColabCli],
+            (ActiveView::Settings, KeyCode::Char('w')) => {
+                vec![AppCommand::SaveUserConfig(self.config.clone())]
+            }
             _ => Vec::new(),
+        }
+    }
+
+    fn cycle_setting(&mut self, forward: bool) {
+        const ACCENTS: [&str; 5] = ["#1793D1", "#3FB950", "#F0B429", "#A371F7", "#F778BA"];
+        const TIMEOUTS: [u64; 5] = [5, 10, 15, 30, 60];
+        match self.selected_setting_idx {
+            0 => {
+                let cur = ACCENTS
+                    .iter()
+                    .position(|a| a.eq_ignore_ascii_case(&self.config.theme_accent))
+                    .unwrap_or(0);
+                let next = if forward {
+                    (cur + 1) % ACCENTS.len()
+                } else if cur == 0 {
+                    ACCENTS.len() - 1
+                } else {
+                    cur - 1
+                };
+                self.config.theme_accent = ACCENTS[next].to_owned();
+            }
+            1 => {
+                let cur = self
+                    .gpu_options
+                    .iter()
+                    .position(|g| *g == self.config.default_gpu)
+                    .unwrap_or(1);
+                let next = if forward {
+                    (cur + 1) % self.gpu_options.len()
+                } else if cur == 0 {
+                    self.gpu_options.len() - 1
+                } else {
+                    cur - 1
+                };
+                self.config.default_gpu = self.gpu_options[next];
+            }
+            2 => {
+                self.config.high_mem = !self.config.high_mem;
+            }
+            _ => {
+                let cur = TIMEOUTS
+                    .iter()
+                    .position(|t| *t == self.config.idle_timeout_mins)
+                    .unwrap_or(2);
+                let next = if forward {
+                    (cur + 1) % TIMEOUTS.len()
+                } else if cur == 0 {
+                    TIMEOUTS.len() - 1
+                } else {
+                    cur - 1
+                };
+                self.config.idle_timeout_mins = TIMEOUTS[next];
+            }
         }
     }
 
@@ -612,6 +798,9 @@ impl AppState {
                     self.selected_agent_idx += 1;
                 }
             }
+            ActiveView::Settings if self.selected_setting_idx < 3 => {
+                self.selected_setting_idx += 1;
+            }
             _ => {}
         }
     }
@@ -637,6 +826,9 @@ impl AppState {
             }
             ActiveView::Metrics => {
                 self.selected_session_idx = self.selected_session_idx.saturating_sub(1);
+            }
+            ActiveView::Settings => {
+                self.selected_setting_idx = self.selected_setting_idx.saturating_sub(1);
             }
         }
     }
@@ -691,6 +883,20 @@ impl AppState {
             AppEvent::WorkflowProgress(ev) => {
                 self.watchdog.record_activity(now);
                 self.workflow_progress.update(ev);
+            }
+            AppEvent::WorkflowsReloaded(list) => {
+                self.workflows = list;
+                self.selected_workflow_idx = 0;
+                self.selected_option_group_idx = 0;
+                self.workflow_option_indices = self
+                    .workflows
+                    .first()
+                    .map(WorkflowManifest::default_selected_options)
+                    .unwrap_or_default();
+            }
+            AppEvent::AgentsReloaded(list) => {
+                self.agent_workspaces = list;
+                self.selected_agent_idx = 0;
             }
             AppEvent::AgentToken(tok) => {
                 self.watchdog.record_activity(now);
@@ -797,5 +1003,42 @@ mod tests {
         };
         state.handle_key(release, now);
         assert_eq!(state.selected_gpu_idx, initial);
+    }
+
+    #[test]
+    fn settings_view_cycles_theme_and_emits_save_and_login_commands() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        state.handle_key(key(KeyCode::F(5)), now);
+        assert_eq!(state.active_view, ActiveView::Settings);
+
+        state.handle_key(key(KeyCode::Right), now);
+        assert_eq!(state.config.theme_accent, "#3FB950");
+
+        let save_cmds = state.handle_key(key(KeyCode::Char('w')), now);
+        assert!(matches!(
+            save_cmds.first(),
+            Some(AppCommand::SaveUserConfig(_))
+        ));
+
+        let login_cmds = state.handle_key(key(KeyCode::Char('l')), now);
+        assert_eq!(login_cmds, vec![AppCommand::GoogleAuthLogin]);
+    }
+
+    #[test]
+    fn create_agent_input_parses_doc_path_and_approval_flag() {
+        let mut state = AppState::new(AppConfig::default());
+        let cmds = state.parse_create_agent_input("reviewer|docs/reviewer.md|y");
+        match cmds.first() {
+            Some(AppCommand::CreateCustomAgent { profile, .. }) => {
+                assert_eq!(profile.id, "reviewer");
+                assert_eq!(
+                    profile.prompt_doc,
+                    Some(std::path::PathBuf::from("docs/reviewer.md"))
+                );
+                assert!(profile.requires_manual_approval);
+            }
+            other => panic!("expected CreateCustomAgent, got {other:?}"),
+        }
     }
 }

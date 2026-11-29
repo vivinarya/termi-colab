@@ -65,7 +65,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
         }
     };
 
-    let line = Line::from(vec![
+    let nav_line = Line::from(vec![
         Span::styled(
             " colab-tui ",
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
@@ -74,7 +74,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
         tab(ActiveView::Workflows, "[F2] Workflows"),
         tab(ActiveView::Assistant, "[F3] Agents"),
         tab(ActiveView::Metrics, "[F4] Metrics"),
-        Span::raw(" | "),
+        tab(ActiveView::Settings, "[F5] Settings"),
+    ]);
+
+    let telemetry_line = Line::from(vec![
+        Span::raw(" "),
         Span::styled(cu_text, Style::default().fg(Color::White)),
         Span::raw(" | "),
         Span::styled(sess_text, Style::default().fg(accent)),
@@ -87,5 +91,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(accent));
-    frame.render_widget(Paragraph::new(line).block(block), area);
+    frame.render_widget(
+        Paragraph::new(vec![nav_line, telemetry_line]).block(block),
+        area,
+    );
 }

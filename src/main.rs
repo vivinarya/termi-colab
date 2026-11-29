@@ -36,6 +36,26 @@ struct WorkerCtx {
 }
 
 fn main() -> Result<()> {
+    if let Some(arg) = std::env::args().nth(1) {
+        match arg.as_str() {
+            "-V" | "--version" => {
+                println!("colab-tui {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "-h" | "--help" => {
+                println!(
+                    "colab-tui {} — Arch-style Google Colab GPU TUI\n\n\
+                     USAGE:\n  colab-tui [OPTIONS]\n\n\
+                     OPTIONS:\n  -h, --help       Print help information\n  -V, --version    Print version\n\n\
+                     CONFIG SEARCH ORDER:\n  1. ./colab-tui.toml\n  2. ~/.config/colab-tui/config.toml\n  3. %APPDATA%\\colab-tui\\config.toml (Windows)",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
     init_redacting_tracing();
     let cfg = AppConfig::load_default()?;
     let colab_bin = resolve_colab_binary(cfg.colab_bin.as_deref());
@@ -96,10 +116,15 @@ fn main() -> Result<()> {
                 };
 
                 for cmd in cmds {
-                    if let AppCommand::OpenInteractiveSsh { session } = cmd {
-                        run_interactive_ssh(terminal, &colab_bin, &session, &mut state);
-                    } else {
-                        spawn_command(rt.handle(), cmd, &ctx);
+                    match cmd {
+                        AppCommand::OpenInteractiveSsh { session } => {
+                            run_interactive_ssh(terminal, &colab_bin, &session, &mut state);
+                        }
+                        AppCommand::GoogleAuthLogin => {
+                            run_interactive_oauth(terminal, &colab_bin, &mut state);
+                            spawn_command(rt.handle(), AppCommand::RefreshTelemetry, &ctx);
+                        }
+                        other => spawn_command(rt.handle(), other, &ctx),
                     }
                 }
             }
@@ -144,6 +169,32 @@ fn run_interactive_ssh(
     match status {
         Ok(s) => state.push_log(&format!("Interactive SSH exited with status: {s}")),
         Err(e) => state.push_log(&format!("Interactive SSH failed: {e}")),
+    }
+}
+
+fn run_interactive_oauth(
+    terminal: &mut ratatui::DefaultTerminal,
+    colab_bin: &Path,
+    state: &mut AppState,
+) {
+    let _ = disable_raw_mode();
+    let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+
+    let status = std::process::Command::new(colab_bin)
+        .args(["usage"])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+
+    let _ = execute!(std::io::stdout(), EnterAlternateScreen);
+    let _ = enable_raw_mode();
+    let _ = terminal.clear();
+
+    match status {
+        Ok(s) if s.success() => state.push_log("Google Colab OAuth verified."),
+        Ok(s) => state.push_log(&format!("Google OAuth exited with status: {s}")),
+        Err(e) => state.push_log(&format!("Failed to launch colab OAuth: {e}")),
     }
 }
 
@@ -421,7 +472,115 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                     let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
                 }
             }
-            AppCommand::OpenInteractiveSsh { .. } => {}
+            AppCommand::InstallColabCli => {
+                let output = tokio::process::Command::new("uv")
+                    .args(["tool", "install", "google-colab-cli"])
+                    .kill_on_drop(true)
+                    .output()
+                    .await;
+                match output {
+                    Ok(out) if out.status.success() => {
+                        let _ = tx.send(AppEvent::LogLine(
+                            "Installed google-colab-cli via uv. Press [l] to sign in.".to_owned(),
+                        ));
+                    }
+                    Ok(out) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(
+                            String::from_utf8_lossy(&out.stderr).into_owned(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(format!("Failed to run uv: {e}")));
+                    }
+                }
+            }
+            AppCommand::SaveUserConfig(cfg) => {
+                let path = AppConfig::user_config_path();
+                match cfg.save_to_path(&path) {
+                    Ok(()) => {
+                        let _ = tx.send(AppEvent::LogLine(format!(
+                            "Saved preferences to {}",
+                            path.display()
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::CreateCustomWorkflow(manifest) => {
+                let cfg = AppConfig::load_default().unwrap_or_default();
+                let root = cfg.primary_workspace_dir();
+                match colab_tui::workflows::save_custom_workflow(&root, &manifest) {
+                    Ok(saved) => {
+                        let _ = tx.send(AppEvent::LogLine(format!(
+                            "Saved workflow to {}",
+                            saved.display()
+                        )));
+                        let reloaded =
+                            colab_tui::workflows::discover_workflows(&cfg.workspace_dirs);
+                        let _ = tx.send(AppEvent::WorkflowsReloaded(reloaded));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::CreateCustomAgent {
+                profile,
+                model,
+                endpoint_url,
+            } => {
+                let cfg = AppConfig::load_default().unwrap_or_default();
+                let root = cfg.primary_workspace_dir();
+                match colab_tui::assistant::save_custom_agent(
+                    &root,
+                    profile,
+                    &model,
+                    &endpoint_url,
+                    &allowed_https_hosts,
+                ) {
+                    Ok(saved) => {
+                        let _ = tx.send(AppEvent::LogLine(format!(
+                            "Saved custom agent to {}",
+                            saved.display()
+                        )));
+                        let reloaded = colab_tui::assistant::discover_agent_workspaces(
+                            &cfg.workspace_dirs,
+                            &allowed_https_hosts,
+                        );
+                        let _ = tx.send(AppEvent::AgentsReloaded(reloaded));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::DeleteCustomAgent { agent_id } => {
+                let cfg = AppConfig::load_default().unwrap_or_default();
+                let root = cfg.primary_workspace_dir();
+                match colab_tui::assistant::delete_custom_agent(&root, &agent_id) {
+                    Ok(true) => {
+                        let _ = tx.send(AppEvent::LogLine(format!(
+                            "Deleted custom agent '{agent_id}'"
+                        )));
+                        let reloaded = colab_tui::assistant::discover_agent_workspaces(
+                            &cfg.workspace_dirs,
+                            &allowed_https_hosts,
+                        );
+                        let _ = tx.send(AppEvent::AgentsReloaded(reloaded));
+                    }
+                    Ok(false) => {
+                        let _ = tx.send(AppEvent::LogLine(format!(
+                            "Agent '{agent_id}' is not in custom_agents.toml"
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::OpenInteractiveSsh { .. } | AppCommand::GoogleAuthLogin => {}
         }
     });
 }

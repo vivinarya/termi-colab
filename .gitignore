@@ -1,4 +1,4 @@
-# Private local workspaces (Braess research & personal 5-agent assistant)
+# Private local workspaces & personal scripts
 workspaces/
 braess/
 *braess*
@@ -11,6 +11,8 @@ hotpot_*.json
 
 # Rust build artifacts
 target/
+dist/
+*.msi
 
 # Python environments & caches
 .venv/

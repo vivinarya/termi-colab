@@ -2,6 +2,7 @@
 
 pub mod assistant;
 pub mod metrics;
+pub mod settings;
 pub mod topbar;
 pub mod workflows;
 pub mod workstation;
@@ -40,7 +41,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Min(10),
             Constraint::Length(3),
         ])
@@ -53,6 +54,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         ActiveView::Workflows => workflows::render(frame, chunks[1], state, accent),
         ActiveView::Assistant => assistant::render(frame, chunks[1], state, accent),
         ActiveView::Metrics => metrics::render(frame, chunks[1], state, accent),
+        ActiveView::Settings => settings::render(frame, chunks[1], state, accent),
     }
 
     render_footer(frame, chunks[2], state, accent);
@@ -61,7 +63,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let text = match &state.input_mode {
         InputMode::Normal => format!(
-            " [F1-F4/1-4] Switch View | [j/k] Select | [/] Filter | [r] Refresh | [q] Stop & Quit | Status: {}",
+            " [F1-F5/1-5] Views | [j/k] Select | [/] Filter | [r] Refresh | [q] Stop & Quit | {}",
             state.status_banner
         ),
         InputMode::FilterLogs => format!(
@@ -86,6 +88,14 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, accent: Color)
         ),
         InputMode::AgentPrompt => format!(
             " Agent prompt: {}_  [Enter] Send  [Esc] Cancel",
+            state.input_buffer
+        ),
+        InputMode::CreateWorkflow => format!(
+            " New workflow (id|gpu|local_script|auto_stop y/n): {}_  [Enter] Save  [Esc] Cancel",
+            state.input_buffer
+        ),
+        InputMode::CreateAgent => format!(
+            " New agent (id|doc_path_or_prompt|approval y/n): {}_  [Enter] Save  [Esc] Cancel",
             state.input_buffer
         ),
     };
@@ -234,5 +244,19 @@ mod tests {
         assert!(text.contains("Task Planner"));
         assert!(text.contains("Manual Approval Required"));
         assert!(text.contains("Send draft"));
+    }
+
+    #[test]
+    fn settings_view_renders_google_auth_and_preferences() {
+        let mut state = AppState::new(AppConfig::default());
+        state.active_view = ActiveView::Settings;
+        let backend = TestBackend::new(120, 35);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| render(f, &state)).expect("draw");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Google Colab Auth"));
+        assert!(text.contains("Google OAuth Login"));
+        assert!(text.contains("Theme Accent"));
+        assert!(text.contains("#1793D1"));
     }
 }

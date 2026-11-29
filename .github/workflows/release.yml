@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x86_64 (.exe + .msi)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Install WiX v4
+        run: dotnet tool install --global wix --version 4.*
+      - name: Build MSI installer
+        run: wix build wix/main.wxs -o colab-tui-windows-x86_64.msi
+      - name: Package portable exe
+        run: Copy-Item target\release\colab-tui.exe colab-tui-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            colab-tui-windows-x86_64.exe
+            colab-tui-windows-x86_64.msi
+
+  build-linux:
+    name: Linux x86_64 (.tar.gz)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package tarball
+        run: tar -czf colab-tui-linux-x86_64.tar.gz -C target/release colab-tui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: colab-tui-linux-x86_64.tar.gz
+
+  publish-release:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
