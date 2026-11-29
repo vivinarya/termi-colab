@@ -1,0 +1,30 @@
+# Generic [F2] Custom Workflow Template
+# Copy to ./workspaces/<name>/workflow.toml or ~/.config/colab-tui/workspaces/<name>/workflow.toml
+
+id = "gpu-benchmark"
+name = "Generic GPU Benchmark"
+description = "Runs a configurable Python workload on Colab and streams JSONL progress telemetry."
+gpu = "l4"
+high_mem = false
+mount_drive = true
+auto_stop_on_complete = true
+local_script = "scripts/benchmark.py"
+remote_script = "/content/benchmark.py"
+runner_args_template = ["--mode", "{mode}", "--batch-size", "{batch_size}"]
+
+[[servers]]
+name = "api-server"
+port = 8000
+command = ["python3", "-m", "http.server", "8000"]
+
+[[options]]
+key = "mode"
+label = "Execution Mode"
+values = ["quick", "full"]
+default_index = 0
+
+[[options]]
+key = "batch_size"
+label = "Batch Size"
+values = ["8", "16", "32"]
+default_index = 1

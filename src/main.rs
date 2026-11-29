@@ -319,6 +319,86 @@ fn spawn_command(
                     let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
                 }
             },
+            AppCommand::LaunchWorkflow {
+                manifest,
+                selected_options,
+            } => {
+                let session = format!("wf-{}", manifest.id);
+                let _ = tx.send(AppEvent::LogLine(format!(
+                    "Provisioning {:?} session '{session}' for workflow '{}'...",
+                    manifest.gpu, manifest.name
+                )));
+                match runner
+                    .new_session(&session, manifest.gpu, manifest.high_mem)
+                    .await
+                {
+                    Ok(_) => {
+                        tracker.set(Some(session.clone()));
+                        let _ = tx.send(AppEvent::SessionProvisioned(session.clone()));
+
+                        if manifest.mount_drive
+                            && let Ok(args) = build_drivemount_args(&session, None)
+                        {
+                            let _ = run_colab_command(&colab_bin, args).await;
+                        }
+
+                        if let Ok(up_args) = build_upload_args(
+                            &session,
+                            &manifest.local_script,
+                            &manifest.remote_script,
+                        ) && let Err(e) = run_colab_command(&colab_bin, up_args).await
+                        {
+                            let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                        }
+
+                        let runner_args =
+                            colab_tui::workflows::build_runner_args(&manifest, &selected_options);
+                        match runner_args {
+                            Ok(wf_args) => {
+                                let mut ssh_args = vec![
+                                    "ssh".to_owned(),
+                                    "-s".to_owned(),
+                                    session.clone(),
+                                    "--".to_owned(),
+                                    "python3".to_owned(),
+                                    manifest.remote_script.clone(),
+                                ];
+                                ssh_args.extend(wf_args);
+                                match run_colab_command(&colab_bin, ssh_args).await {
+                                    Ok(out) => {
+                                        for line in out.stdout.lines() {
+                                            if let Some(ev) =
+                                                colab_tui::workflows::progress::parse_progress_line(
+                                                    line,
+                                                )
+                                            {
+                                                let _ = tx.send(AppEvent::WorkflowProgress(ev));
+                                            }
+                                            let _ = tx.send(AppEvent::LogLine(line.to_owned()));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                            }
+                        }
+
+                        if manifest.auto_stop_on_complete {
+                            tunnels.lock().await.close_all().await;
+                            let _ = runner.stop_session(&session).await;
+                            tracker.set(None);
+                            let _ = tx.send(AppEvent::SessionStopped(session));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
             AppCommand::OpenInteractiveSsh { .. } => {}
         }
     });

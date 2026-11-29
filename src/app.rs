@@ -10,6 +10,8 @@ use crate::colab::parser::{
 use crate::config::{AppConfig, GpuTier};
 use crate::security::redact_secrets;
 use crate::watchdog::IdleWatchdog;
+use crate::workflows::progress::{ProgressTracker, WorkflowProgressEvent, parse_progress_line};
+use crate::workflows::{WorkflowManifest, discover_workflows};
 
 const MAX_LOG_LINES: usize = 500;
 
@@ -82,6 +84,10 @@ pub enum AppCommand {
         remote: String,
         local: String,
     },
+    LaunchWorkflow {
+        manifest: WorkflowManifest,
+        selected_options: Vec<usize>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +99,7 @@ pub enum AppEvent {
     SessionProvisioned(String),
     SessionStopped(String),
     TunnelsUpdated(Vec<u16>),
+    WorkflowProgress(WorkflowProgressEvent),
     LogLine(String),
     ErrorMessage(String),
 }
@@ -114,6 +121,11 @@ pub struct AppState {
     pub sessions: Vec<SessionInfo>,
     pub selected_session_idx: usize,
     pub active_tunnel_ports: Vec<u16>,
+    pub workflows: Vec<WorkflowManifest>,
+    pub selected_workflow_idx: usize,
+    pub selected_option_group_idx: usize,
+    pub workflow_option_indices: Vec<usize>,
+    pub workflow_progress: ProgressTracker,
     pub logs: Vec<String>,
     pub log_filter: String,
     pub log_scroll: usize,
@@ -133,6 +145,11 @@ impl AppState {
             GpuTier::A100 => 3,
             GpuTier::G4 => 4,
         };
+        let workflows = discover_workflows(&config.workspace_dirs);
+        let workflow_option_indices = workflows
+            .first()
+            .map(WorkflowManifest::default_selected_options)
+            .unwrap_or_default();
         Self {
             config,
             active_view: ActiveView::Workstation,
@@ -155,6 +172,11 @@ impl AppState {
             sessions: Vec::new(),
             selected_session_idx: 0,
             active_tunnel_ports: Vec::new(),
+            workflows,
+            selected_workflow_idx: 0,
+            selected_option_group_idx: 0,
+            workflow_option_indices,
+            workflow_progress: ProgressTracker::default(),
             logs: Vec::new(),
             log_filter: String::new(),
             log_scroll: 0,
@@ -170,6 +192,10 @@ impl AppState {
 
     pub fn active_session_name(&self) -> Option<&str> {
         self.active_session.as_deref()
+    }
+
+    pub fn selected_workflow(&self) -> Option<&WorkflowManifest> {
+        self.workflows.get(self.selected_workflow_idx)
     }
 
     pub fn orphan_count(&self) -> usize {
@@ -413,7 +439,71 @@ impl AppState {
                     }]
                 })
                 .unwrap_or_default(),
+            (ActiveView::Workflows, KeyCode::Char('n')) => {
+                if let Some(wf) = self.selected_workflow()
+                    && self.selected_option_group_idx + 1 < wf.options.len()
+                {
+                    self.selected_option_group_idx += 1;
+                }
+                Vec::new()
+            }
+            (ActiveView::Workflows, KeyCode::Char('N')) => {
+                self.selected_option_group_idx = self.selected_option_group_idx.saturating_sub(1);
+                Vec::new()
+            }
+            (ActiveView::Workflows, KeyCode::Char('l') | KeyCode::Right) => {
+                self.cycle_workflow_option(true);
+                Vec::new()
+            }
+            (ActiveView::Workflows, KeyCode::Char('h') | KeyCode::Left) => {
+                self.cycle_workflow_option(false);
+                Vec::new()
+            }
+            (ActiveView::Workflows, KeyCode::Enter) => self
+                .selected_workflow()
+                .cloned()
+                .map(|manifest| {
+                    vec![AppCommand::LaunchWorkflow {
+                        manifest,
+                        selected_options: self.workflow_option_indices.clone(),
+                    }]
+                })
+                .unwrap_or_default(),
+            (ActiveView::Workflows, KeyCode::Char('x')) => self
+                .active_session
+                .clone()
+                .map(|session| {
+                    vec![
+                        AppCommand::CloseAllTunnels,
+                        AppCommand::StopSession { session },
+                    ]
+                })
+                .unwrap_or_default(),
             _ => Vec::new(),
+        }
+    }
+
+    fn cycle_workflow_option(&mut self, forward: bool) {
+        let Some(wf) = self.workflows.get(self.selected_workflow_idx) else {
+            return;
+        };
+        let Some(group) = wf.options.get(self.selected_option_group_idx) else {
+            return;
+        };
+        if group.values.is_empty() {
+            return;
+        }
+        if let Some(slot) = self
+            .workflow_option_indices
+            .get_mut(self.selected_option_group_idx)
+        {
+            if forward {
+                *slot = (*slot + 1) % group.values.len();
+            } else if *slot == 0 {
+                *slot = group.values.len() - 1;
+            } else {
+                *slot -= 1;
+            }
         }
     }
 
@@ -423,6 +513,15 @@ impl AppState {
                 if self.selected_gpu_idx + 1 < self.gpu_options.len() {
                     self.selected_gpu_idx += 1;
                 }
+            }
+            ActiveView::Workflows if self.selected_workflow_idx + 1 < self.workflows.len() => {
+                self.selected_workflow_idx += 1;
+                self.selected_option_group_idx = 0;
+                self.workflow_option_indices = self
+                    .workflows
+                    .get(self.selected_workflow_idx)
+                    .map(WorkflowManifest::default_selected_options)
+                    .unwrap_or_default();
             }
             ActiveView::Metrics if self.selected_session_idx + 1 < self.sessions.len() => {
                 self.selected_session_idx += 1;
@@ -435,6 +534,17 @@ impl AppState {
         match self.active_view {
             ActiveView::Workstation => {
                 self.selected_gpu_idx = self.selected_gpu_idx.saturating_sub(1);
+            }
+            ActiveView::Workflows => {
+                if self.selected_workflow_idx > 0 {
+                    self.selected_workflow_idx -= 1;
+                    self.selected_option_group_idx = 0;
+                    self.workflow_option_indices = self
+                        .workflows
+                        .get(self.selected_workflow_idx)
+                        .map(WorkflowManifest::default_selected_options)
+                        .unwrap_or_default();
+                }
             }
             ActiveView::Metrics => {
                 self.selected_session_idx = self.selected_session_idx.saturating_sub(1);
@@ -490,8 +600,15 @@ impl AppState {
             AppEvent::TunnelsUpdated(ports) => {
                 self.active_tunnel_ports = ports;
             }
+            AppEvent::WorkflowProgress(ev) => {
+                self.watchdog.record_activity(now);
+                self.workflow_progress.update(ev);
+            }
             AppEvent::LogLine(line) => {
                 self.watchdog.record_activity(now);
+                if let Some(ev) = parse_progress_line(&line) {
+                    self.workflow_progress.update(ev);
+                }
                 self.push_log(&line);
             }
             AppEvent::ErrorMessage(msg) => {

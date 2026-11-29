@@ -2,6 +2,7 @@
 
 pub mod metrics;
 pub mod topbar;
+pub mod workflows;
 pub mod workstation;
 
 use ratatui::Frame;
@@ -48,13 +49,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
 
     match state.active_view {
         ActiveView::Workstation => workstation::render(frame, chunks[1], state, accent),
-        ActiveView::Workflows => render_placeholder_view(
-            frame,
-            chunks[1],
-            accent,
-            "[F2] Custom Workflows",
-            "Load TOML workflow presets from ./workspaces/*.toml or ~/.config/colab-tui/workspaces/*.toml (Phase 3).",
-        ),
+        ActiveView::Workflows => workflows::render(frame, chunks[1], state, accent),
         ActiveView::Assistant => render_placeholder_view(
             frame,
             chunks[1],
@@ -205,5 +200,31 @@ mod tests {
         let text = buffer_text(&terminal);
         assert!(text.contains("Tesla T4"));
         assert!(text.contains("orphan-l4"));
+    }
+
+    #[test]
+    fn workflows_view_renders_options_and_live_progress() {
+        let mut state = AppState::new(AppConfig::default());
+        state.active_view = ActiveView::Workflows;
+        let raw = std::fs::read_to_string("examples/workflow.example.toml").expect("example");
+        let wf: crate::workflows::WorkflowManifest = toml::from_str(&raw).expect("toml");
+        state.workflow_option_indices = wf.default_selected_options();
+        state.workflows = vec![wf];
+        state
+            .workflow_progress
+            .update(crate::workflows::progress::WorkflowProgressEvent {
+                episode: 50,
+                total: 200,
+                p95_latency_s: Some(2.45),
+                em: Some(0.62),
+                ..Default::default()
+            });
+        let backend = TestBackend::new(120, 35);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| render(f, &state)).expect("draw");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Generic GPU Benchmark"));
+        assert!(text.contains("50 / 200"));
+        assert!(text.contains("2.45"));
     }
 }
