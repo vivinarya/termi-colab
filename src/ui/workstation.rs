@@ -4,10 +4,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph};
 
 use crate::app::AppState;
 use crate::config::GpuTier;
+use crate::ui::{BORDER_MUTED, MINT_OK, TEXT_MUTED, TEXT_PRIMARY};
 
 fn gpu_label(tier: GpuTier) -> &'static str {
     match tier {
@@ -61,18 +62,19 @@ fn render_gpu_picker(frame: &mut Frame, area: Rect, state: &AppState, accent: Co
         .collect();
 
     let title = if state.high_mem {
-        "[F1] GPU [high-mem: ON]"
+        " [F1] GPU [high-mem: ON] "
     } else {
-        "[F1] GPU [high-mem: OFF]"
+        " [F1] GPU [high-mem: OFF] "
     };
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent));
     frame.render_widget(List::new(items).block(block), area);
 }
 
-fn render_port_forwards(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
+fn render_port_forwards(frame: &mut Frame, area: Rect, state: &AppState, _accent: Color) {
     let mut lines: Vec<Line> = state
         .config
         .default_port_forwards
@@ -80,7 +82,7 @@ fn render_port_forwards(frame: &mut Frame, area: Rect, state: &AppState, accent:
         .map(|port| {
             let open = state.active_tunnel_ports.contains(port);
             let badge = if open { "[OPEN]" } else { "[closed]" };
-            let color = if open { Color::Green } else { Color::DarkGray };
+            let color = if open { MINT_OK } else { TEXT_MUTED };
             Line::styled(
                 format!(" 127.0.0.1:{port} -> VM:{port} {badge}"),
                 Style::default().fg(color),
@@ -92,46 +94,63 @@ fn render_port_forwards(frame: &mut Frame, area: Rect, state: &AppState, accent:
         if !state.config.default_port_forwards.contains(port) {
             lines.push(Line::styled(
                 format!(" 127.0.0.1:{port} -> VM:{port} [OPEN]"),
-                Style::default().fg(Color::Green),
+                Style::default().fg(MINT_OK),
             ));
         }
     }
 
     let block = Block::default()
-        .title("SSH Port Forwards (127.0.0.1)")
+        .title(" SSH Port Forwards (127.0.0.1) ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_actions(frame: &mut Frame, area: Rect, accent: Color) {
+fn render_actions(frame: &mut Frame, area: Rect, _accent: Color) {
     let lines = vec![
-        Line::from(" [p] Provision VM   [x] Stop VM"),
-        Line::from(" [h] Toggle HighMem [s] Colab SSH"),
-        Line::from(" [e] Run .py/.sh    [m] Mount Drive"),
-        Line::from(" [u] Upload File    [d] Download"),
-        Line::from(" [f] Toggle Port    [t] Custom Port"),
+        Line::styled(
+            " [p] Provision VM   [x] Stop VM",
+            Style::default().fg(TEXT_PRIMARY),
+        ),
+        Line::styled(
+            " [h] Toggle HighMem [s] Colab SSH",
+            Style::default().fg(TEXT_PRIMARY),
+        ),
+        Line::styled(
+            " [e] Run .py/.sh    [m] Mount Drive",
+            Style::default().fg(TEXT_PRIMARY),
+        ),
+        Line::styled(
+            " [u] Upload File    [d] Download",
+            Style::default().fg(TEXT_PRIMARY),
+        ),
+        Line::styled(
+            " [f] Toggle Port    [t] Custom Port",
+            Style::default().fg(TEXT_PRIMARY),
+        ),
     ];
     let block = Block::default()
-        .title("Controls")
+        .title(" Controls ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_logs(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
+fn render_logs(frame: &mut Frame, area: Rect, state: &AppState, _accent: Color) {
     let filtered = state.filtered_logs();
     let start = state.log_scroll.min(filtered.len());
     let lines: Vec<Line> = filtered[start..]
         .iter()
-        .map(|line| Line::raw(*line))
+        .map(|line| Line::styled(*line, Style::default().fg(TEXT_PRIMARY)))
         .collect();
 
     let title = if state.log_filter.is_empty() {
-        format!("Live Output ({} lines)", filtered.len())
+        format!(" Live Output ({} lines) ", filtered.len())
     } else {
         format!(
-            "Live Output (filter: '{}', {} lines)",
+            " Live Output (filter: '{}', {} lines) ",
             state.log_filter,
             filtered.len()
         )
@@ -139,6 +158,7 @@ fn render_logs(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }

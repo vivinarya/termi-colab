@@ -4,7 +4,7 @@ A zero-browser Rust Terminal User Interface (`ratatui`) for turning Google Colab
 
 ## Features
 
-- **Style:** Customizable accent color (default `#1793D1` cyan) on a dark terminal canvas with `j`/`k`/`g`/`G`/`/`/`q` navigation.
+- **Style:** Translucent terminal canvas with rounded borders, a sunset-gradient `TERMI-COLAB` launch splash screen, a 1-line powerline statusbar, 6 customizable theme accent presets (default `#1793D1` cyan), and `j`/`k`/`g`/`G`/`/`/`q` navigation.
 - **Persistent Telemetry Top Bar & `[F4] Metrics`:** Live Compute Unit (CU) balance, burn rate (`CU/hr`), estimated remaining runtime, GPU utilization/VRAM/temperature/power (`nvidia-smi`), VM RAM/CPU load, and orphan session detection across your account.
 - **`[F1] Workstation`:** Provision and switch between `CPU`, `T4` (16 GB), `L4` (24 GB), `A100` (80 GB), and `G4` Blackwell (96 GB) with optional `--high-mem`; execute `.py`/`.sh` scripts; open interactive `colab ssh`; mount Google Drive; upload/download files; and forward ports (`8000`, `11434`, `8888`, `6006`, or custom) strictly over `127.0.0.1`.
 - **`[F2] Custom Workflows`:** Generic TOML-driven workflow runner loading presets from `./workspaces/` or `~/.config/colab-tui/workspaces/`, plus an in-TUI `[a]` creator (`id|gpu|local_script|auto_stop y/n`), live JSONL progress telemetry, and optional automatic `colab stop` on completion.

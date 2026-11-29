@@ -3,6 +3,7 @@
 pub mod assistant;
 pub mod metrics;
 pub mod settings;
+pub mod splash;
 pub mod topbar;
 pub mod workflows;
 pub mod workstation;
@@ -10,12 +11,22 @@ pub mod workstation;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 
 use crate::app::{ActiveView, AppState, InputMode};
 
 pub const ARCH_CYAN: Color = Color::Rgb(0x17, 0x93, 0xD1);
-pub const ARCH_BG: Color = Color::Rgb(0x0D, 0x11, 0x17);
+pub const PEACH_TOP: Color = Color::Rgb(0xF4, 0x97, 0x8E);
+pub const APRICOT_MID: Color = Color::Rgb(0xF8, 0xAD, 0x9D);
+pub const GOLD_LOW: Color = Color::Rgb(0xF2, 0xC5, 0x7C);
+pub const SHADOW_SLATE: Color = Color::Rgb(0x4A, 0x58, 0x70);
+pub const BORDER_MUTED: Color = Color::Rgb(0x41, 0x48, 0x68);
+pub const MINT_OK: Color = Color::Rgb(0x73, 0xDA, 0xCA);
+pub const ROSE_ACCENT: Color = Color::Rgb(0xF7, 0x76, 0x8E);
+pub const CYAN_ACCENT: Color = Color::Rgb(0x7D, 0xCF, 0xFF);
+pub const TEXT_PRIMARY: Color = Color::Rgb(0xC0, 0xCA, 0xF5);
+pub const TEXT_MUTED: Color = Color::Rgb(0x78, 0x7C, 0x99);
 
 /// Parses `#RRGGBB` hex color strings, falling back to Arch Linux cyan (`#1793D1`).
 pub fn parse_hex_color(hex: &str) -> Color {
@@ -36,14 +47,18 @@ pub fn parse_hex_color(hex: &str) -> Color {
 pub fn render(frame: &mut Frame, state: &AppState) {
     let accent = parse_hex_color(&state.config.theme_accent);
     let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(ARCH_BG)), area);
+
+    if state.show_splash {
+        splash::render(frame, area, state, accent);
+        return;
+    }
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4),
             Constraint::Min(10),
-            Constraint::Length(3),
+            Constraint::Length(1),
         ])
         .split(area);
 
@@ -61,54 +76,66 @@ pub fn render(frame: &mut Frame, state: &AppState) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
-    let text = match &state.input_mode {
-        InputMode::Normal => format!(
-            " [F1-F5/1-5] Views | [j/k] Select | [/] Filter | [r] Refresh | [q] Stop & Quit | {}",
-            state.status_banner
-        ),
-        InputMode::FilterLogs => format!(
-            " Filter logs (/): {}_  [Enter] Apply  [Esc] Cancel",
-            state.input_buffer
-        ),
-        InputMode::RunScriptPath => format!(
-            " Run local .py/.sh path: {}_  [Enter] Run  [Esc] Cancel",
-            state.input_buffer
-        ),
-        InputMode::UploadLocalPath => format!(
-            " Upload local file to /content/: {}_  [Enter] Upload  [Esc] Cancel",
-            state.input_buffer
-        ),
-        InputMode::DownloadRemotePath => format!(
-            " Download remote /content/... path: {}_  [Enter] Download  [Esc] Cancel",
-            state.input_buffer
-        ),
-        InputMode::CustomTunnelPort => format!(
-            " Forward 127.0.0.1:<port>: {}_  [Enter] Toggle  [Esc] Cancel",
-            state.input_buffer
-        ),
-        InputMode::AgentPrompt => format!(
-            " Agent prompt: {}_  [Enter] Send  [Esc] Cancel",
-            state.input_buffer
-        ),
-        InputMode::CreateWorkflow => format!(
-            " New workflow (id|gpu|local_script|auto_stop y/n): {}_  [Enter] Save  [Esc] Cancel",
-            state.input_buffer
-        ),
-        InputMode::CreateAgent => format!(
-            " New agent (id|doc_path_or_prompt|approval y/n): {}_  [Enter] Save  [Esc] Cancel",
-            state.input_buffer
-        ),
+    let line = match &state.input_mode {
+        InputMode::Normal => {
+            let sess = state.active_session_name().unwrap_or("offline");
+            Line::from(vec![
+                Span::styled(
+                    " NORMAL ",
+                    Style::default()
+                        .bg(accent)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {sess} "),
+                    Style::default().fg(MINT_OK).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " [F1-F5] Views  [j/k] Nav  [/] Filter  [r] Refresh  [q] Stop+Quit  ",
+                    Style::default().fg(TEXT_MUTED),
+                ),
+                Span::styled(
+                    format!(" {} ", state.status_banner),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            ])
+        }
+        mode => {
+            let label = match mode {
+                InputMode::Normal => "",
+                InputMode::FilterLogs => "Filter (/):",
+                InputMode::RunScriptPath => "Run .py/.sh:",
+                InputMode::UploadLocalPath => "Upload local -> /content/:",
+                InputMode::DownloadRemotePath => "Download /content/...:",
+                InputMode::CustomTunnelPort => "Forward 127.0.0.1:<port>:",
+                InputMode::AgentPrompt => "Agent prompt:",
+                InputMode::CreateWorkflow => "New workflow (id|gpu|script|auto_stop y/n):",
+                InputMode::CreateAgent => "New agent (id|doc_or_prompt|approval y/n):",
+            };
+            Line::from(vec![
+                Span::styled(
+                    " INPUT ",
+                    Style::default()
+                        .bg(ROSE_ACCENT)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {label} {}_ ", state.input_buffer),
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " [Enter] Confirm  [Esc] Cancel",
+                    Style::default().fg(TEXT_MUTED),
+                ),
+            ])
+        }
     };
 
-    let style = if state.input_mode == InputMode::Normal {
-        Style::default().fg(Color::Gray)
-    } else {
-        Style::default().fg(accent).add_modifier(Modifier::BOLD)
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
-    frame.render_widget(Paragraph::new(text).style(style).block(block), area);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 #[cfg(test)]
@@ -136,6 +163,18 @@ mod tests {
     fn parse_hex_color_falls_back_to_arch_cyan() {
         assert_eq!(parse_hex_color("#1793D1"), Color::Rgb(0x17, 0x93, 0xD1));
         assert_eq!(parse_hex_color("invalid"), Color::Rgb(0x17, 0x93, 0xD1));
+    }
+
+    #[test]
+    fn splash_screen_renders_termi_colab_banner() {
+        let state = AppState::with_splash(AppConfig::default());
+        let backend = TestBackend::new(120, 35);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| render(f, &state)).expect("draw");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("termi-colab"));
+        assert!(text.contains("launch termi-colab"));
+        assert!(text.contains("F1 Workstation"));
     }
 
     #[test]

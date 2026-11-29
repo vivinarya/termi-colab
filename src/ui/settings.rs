@@ -4,9 +4,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::app::AppState;
+use crate::ui::BORDER_MUTED;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let rows = Layout::default()
@@ -41,8 +42,9 @@ fn render_auth_panel(frame: &mut Frame, area: Rect, state: &AppState, accent: Co
     ];
 
     let block = Block::default()
-        .title("[F5] Google Colab Auth & Environment")
+        .title(" [F5] Google Colab Auth & Environment ")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -100,8 +102,9 @@ fn render_preferences_panel(frame: &mut Frame, area: Rect, state: &AppState, acc
     }
 
     let block = Block::default()
-        .title("Customizable Preferences")
+        .title(" Customizable Preferences ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }

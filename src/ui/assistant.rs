@@ -4,10 +4,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::app::AppState;
 use crate::assistant::guardrails::ApprovalGate;
+use crate::ui::{BORDER_MUTED, GOLD_LOW};
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let cols = Layout::default()
@@ -26,8 +27,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
 fn render_agent_sidebar(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let Some(ws) = state.agent_workspaces.first() else {
         let block = Block::default()
-            .title("[F3] Agents ([a] Add from Doc)")
+            .title(" [F3] Agents ([a] Add from Doc) ")
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(accent));
         frame.render_widget(
             Paragraph::new(
@@ -69,8 +71,9 @@ fn render_agent_sidebar(frame: &mut Frame, area: Rect, state: &AppState, accent:
         .collect();
 
     let list_block = Block::default()
-        .title(format!("[F3] {} ({:?})", ws.name, ws.gpu))
+        .title(format!(" [F3] {} ({:?}) ", ws.name, ws.gpu))
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent));
     frame.render_widget(List::new(items).block(list_block), rows[0]);
 
@@ -85,13 +88,14 @@ fn render_agent_sidebar(frame: &mut Frame, area: Rect, state: &AppState, accent:
         Line::from(" [y/n] Approval [j/k] Select"),
     ];
     let info_block = Block::default()
-        .title("Endpoint & Guardrails")
+        .title(" Endpoint & Guardrails ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(Paragraph::new(info).block(info_block), rows[1]);
 }
 
-fn render_transcript(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
+fn render_transcript(frame: &mut Frame, area: Rect, state: &AppState, _accent: Color) {
     let lines: Vec<Line> = if state.agent_transcript.is_empty() {
         vec![Line::from(" Press [i] to send a prompt over SSE...")]
     } else {
@@ -103,9 +107,10 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &AppState, accent: Co
     };
 
     let block = Block::default()
-        .title("Live SSE Stream")
+        .title(" Live SSE Stream ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -143,9 +148,10 @@ fn render_approval_modal(
         ),
     ];
     let block = Block::default()
-        .title("Manual Approval Required")
+        .title(" Manual Approval Required ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(GOLD_LOW));
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })

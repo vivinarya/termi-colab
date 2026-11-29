@@ -4,9 +4,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Gauge, List, ListItem, Paragraph};
 
 use crate::app::AppState;
+use crate::ui::{BORDER_MUTED, GOLD_LOW, MINT_OK, TEXT_PRIMARY};
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let rows = Layout::default()
@@ -52,8 +53,9 @@ fn render_billing_card(frame: &mut Frame, area: Rect, state: &AppState, accent: 
     };
 
     let block = Block::default()
-        .title("[F4] Account & Compute Unit Billing")
+        .title(" [F4] Account & Compute Unit Billing ")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -76,13 +78,13 @@ fn render_hardware_gauges(frame: &mut Frame, area: Rect, state: &AppState, accen
                     "{}/{} MiB | {}% util | {}C | {power}",
                     g.vram_used_mib, g.vram_total_mib, g.utilization_pct, g.temperature_c
                 ),
-                format!("GPU: {}", g.name),
+                format!(" GPU: {} ", g.name),
             )
         }
         None => (
             0.0,
             "No active GPU telemetry".to_owned(),
-            "GPU: idle".to_owned(),
+            " GPU: idle ".to_owned(),
         ),
     };
 
@@ -91,9 +93,11 @@ fn render_hardware_gauges(frame: &mut Frame, area: Rect, state: &AppState, accen
             Block::default()
                 .title(gpu_title)
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(accent)),
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_MUTED)),
         )
         .gauge_style(Style::default().fg(accent))
+        .use_unicode(true)
         .ratio(vram_ratio)
         .label(vram_label);
     frame.render_widget(vram_gauge, cols[0]);
@@ -121,11 +125,13 @@ fn render_hardware_gauges(frame: &mut Frame, area: Rect, state: &AppState, accen
     let vm_gauge = Gauge::default()
         .block(
             Block::default()
-                .title("VM System RAM & CPU Load")
+                .title(" VM System RAM & CPU Load ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(accent)),
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_MUTED)),
         )
-        .gauge_style(Style::default().fg(Color::Green))
+        .gauge_style(Style::default().fg(MINT_OK))
+        .use_unicode(true)
         .ratio(ram_ratio)
         .label(vm_label);
     frame.render_widget(vm_gauge, cols[1]);
@@ -145,9 +151,9 @@ fn render_sessions_table(frame: &mut Frame, area: Rect, state: &AppState, accent
                 let style = if i == state.selected_session_idx {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else if is_orphan {
-                    Style::default().fg(Color::Yellow)
+                    Style::default().fg(GOLD_LOW)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(TEXT_PRIMARY)
                 };
                 ListItem::new(format!(
                     " {tag} {} | {} | {} | {:?}",
@@ -159,8 +165,9 @@ fn render_sessions_table(frame: &mut Frame, area: Rect, state: &AppState, accent
     };
 
     let block = Block::default()
-        .title("Active & Orphan Sessions ([K] Kill Selected)")
+        .title(" Active & Orphan Sessions ([K] Kill Selected) ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(List::new(items).block(block), area);
 }

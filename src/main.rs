@@ -75,7 +75,8 @@ fn main() -> Result<()> {
         tx,
     };
 
-    let mut state = AppState::new(cfg);
+    let mut state = AppState::with_splash(cfg);
+    let splash_started = Instant::now();
     spawn_command(rt.handle(), AppCommand::RefreshTelemetry, &ctx);
 
     let res: std::io::Result<()> = ratatui::run(|terminal| {
@@ -83,6 +84,10 @@ fn main() -> Result<()> {
         loop {
             while let Ok(ev) = rx.try_recv() {
                 state.apply_event(ev, Instant::now());
+            }
+
+            if state.show_splash && splash_started.elapsed() >= Duration::from_millis(2500) {
+                state.show_splash = false;
             }
 
             let now = Instant::now();

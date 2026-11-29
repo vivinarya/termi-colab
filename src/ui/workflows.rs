@@ -4,9 +4,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Gauge, List, ListItem, Paragraph};
 
 use crate::app::AppState;
+use crate::ui::BORDER_MUTED;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let cols = Layout::default()
@@ -53,8 +54,9 @@ fn render_workflow_list(frame: &mut Frame, area: Rect, state: &AppState, accent:
     };
 
     let block = Block::default()
-        .title("[F2] Workflows ([a] Add, [Enter] Launch)")
+        .title(" [F2] Workflows ([a] Add, [Enter] Launch) ")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent));
     frame.render_widget(List::new(items).block(block), area);
 }
@@ -106,9 +108,10 @@ fn render_option_groups(frame: &mut Frame, area: Rect, state: &AppState, accent:
     }
 
     let block = Block::default()
-        .title("Workflow Parameters")
+        .title(" Workflow Parameters ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -131,11 +134,13 @@ fn render_progress_panel(frame: &mut Frame, area: Rect, state: &AppState, accent
     let gauge = Gauge::default()
         .block(
             Block::default()
-                .title("Live Workflow Progress")
+                .title(" Live Workflow Progress ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(accent)),
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_MUTED)),
         )
         .gauge_style(Style::default().fg(accent))
+        .use_unicode(true)
         .ratio(ratio)
         .label(label);
     frame.render_widget(gauge, rows[0]);
@@ -176,9 +181,10 @@ fn render_progress_panel(frame: &mut Frame, area: Rect, state: &AppState, accent
     };
 
     let details_block = Block::default()
-        .title("Telemetry & Checkpoints")
+        .title(" Telemetry & Checkpoints ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(Paragraph::new(metric_lines).block(details_block), rows[1]);
 }
 

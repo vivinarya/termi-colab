@@ -164,6 +164,7 @@ pub struct AppState {
     pub approval_gate: ApprovalGate,
     pub selected_setting_idx: usize,
     pub colab_cli_display: String,
+    pub show_splash: bool,
     pub logs: Vec<String>,
     pub log_filter: String,
     pub log_scroll: usize,
@@ -228,6 +229,7 @@ impl AppState {
             approval_gate: ApprovalGate::Idle,
             selected_setting_idx: 0,
             colab_cli_display,
+            show_splash: false,
             logs: Vec::new(),
             log_filter: String::new(),
             log_scroll: 0,
@@ -235,6 +237,12 @@ impl AppState {
             watchdog,
             should_quit: false,
         }
+    }
+
+    pub fn with_splash(config: AppConfig) -> Self {
+        let mut state = Self::new(config);
+        state.show_splash = true;
+        state
     }
 
     pub fn selected_gpu(&self) -> GpuTier {
@@ -280,6 +288,23 @@ impl AppState {
             return Vec::new();
         }
         self.watchdog.record_activity(now);
+        if self.show_splash {
+            self.show_splash = false;
+            return match key.code {
+                KeyCode::F(1)
+                | KeyCode::Char('1')
+                | KeyCode::F(2)
+                | KeyCode::Char('2')
+                | KeyCode::F(3)
+                | KeyCode::Char('3')
+                | KeyCode::F(4)
+                | KeyCode::Char('4')
+                | KeyCode::F(5)
+                | KeyCode::Char('5')
+                | KeyCode::Char('q') => self.handle_normal_key(key),
+                _ => Vec::new(),
+            };
+        }
         if self.input_mode != InputMode::Normal {
             return self.handle_input_key(key);
         }
@@ -696,7 +721,9 @@ impl AppState {
     }
 
     fn cycle_setting(&mut self, forward: bool) {
-        const ACCENTS: [&str; 5] = ["#1793D1", "#3FB950", "#F0B429", "#A371F7", "#F778BA"];
+        const ACCENTS: [&str; 6] = [
+            "#1793D1", "#7DCFFF", "#F4978E", "#73DACA", "#BB9AF7", "#F7768E",
+        ];
         const TIMEOUTS: [u64; 5] = [5, 10, 15, 30, 60];
         match self.selected_setting_idx {
             0 => {
@@ -1013,7 +1040,7 @@ mod tests {
         assert_eq!(state.active_view, ActiveView::Settings);
 
         state.handle_key(key(KeyCode::Right), now);
-        assert_eq!(state.config.theme_accent, "#3FB950");
+        assert_eq!(state.config.theme_accent, "#7DCFFF");
 
         let save_cmds = state.handle_key(key(KeyCode::Char('w')), now);
         assert!(matches!(

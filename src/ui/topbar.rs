@@ -6,9 +6,10 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::app::{ActiveView, AppState};
+use crate::ui::{BORDER_MUTED, GOLD_LOW, MINT_OK, ROSE_ACCENT, TEXT_MUTED, TEXT_PRIMARY};
 use crate::watchdog::WatchdogStatus;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
@@ -31,14 +32,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     };
 
     let (wd_text, wd_color) = match state.watchdog.evaluate(Instant::now()) {
-        WatchdogStatus::NoSession => ("Idle: --".to_owned(), Color::DarkGray),
+        WatchdogStatus::NoSession => ("Idle: --".to_owned(), TEXT_MUTED),
         WatchdogStatus::Active { remaining_secs } => (
             format!(
                 "Idle: {:02}:{:02}",
                 remaining_secs / 60,
                 remaining_secs % 60
             ),
-            Color::Green,
+            MINT_OK,
         ),
         WatchdogStatus::Warning { remaining_secs } => (
             format!(
@@ -46,9 +47,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
                 remaining_secs / 60,
                 remaining_secs % 60
             ),
-            Color::Yellow,
+            GOLD_LOW,
         ),
-        WatchdogStatus::Expired { .. } => ("EXPIRED".to_owned(), Color::Red),
+        WatchdogStatus::Expired { .. } => ("EXPIRED".to_owned(), ROSE_ACCENT),
     };
 
     let tab = |view: ActiveView, label: &'static str| {
@@ -61,13 +62,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(format!(" {label} "), Style::default().fg(Color::Gray))
+            Span::styled(format!(" {label} "), Style::default().fg(TEXT_MUTED))
         }
     };
 
     let nav_line = Line::from(vec![
         Span::styled(
-            " colab-tui ",
+            " TERMI-COLAB ",
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
         ),
         tab(ActiveView::Workstation, "[F1] Workstation"),
@@ -79,18 +80,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
 
     let telemetry_line = Line::from(vec![
         Span::raw(" "),
-        Span::styled(cu_text, Style::default().fg(Color::White)),
-        Span::raw(" | "),
+        Span::styled(cu_text, Style::default().fg(TEXT_PRIMARY)),
+        Span::styled("  │  ", Style::default().fg(BORDER_MUTED)),
         Span::styled(sess_text, Style::default().fg(accent)),
-        Span::raw(" | "),
-        Span::styled(gpu_text, Style::default().fg(Color::White)),
-        Span::raw(" | "),
+        Span::styled("  │  ", Style::default().fg(BORDER_MUTED)),
+        Span::styled(gpu_text, Style::default().fg(TEXT_PRIMARY)),
+        Span::styled("  │  ", Style::default().fg(BORDER_MUTED)),
         Span::styled(wd_text, Style::default().fg(wd_color)),
     ]);
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_MUTED));
     frame.render_widget(
         Paragraph::new(vec![nav_line, telemetry_line]).block(block),
         area,
