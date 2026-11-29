@@ -1,0 +1,209 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod metrics;
+pub mod topbar;
+pub mod workstation;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::{Block, Borders, Paragraph};
+
+use crate::app::{ActiveView, AppState, InputMode};
+
+pub const ARCH_CYAN: Color = Color::Rgb(0x17, 0x93, 0xD1);
+pub const ARCH_BG: Color = Color::Rgb(0x0D, 0x11, 0x17);
+
+/// Parses `#RRGGBB` hex color strings, falling back to Arch Linux cyan (`#1793D1`).
+pub fn parse_hex_color(hex: &str) -> Color {
+    let trimmed = hex.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&trimmed[1..3], 16),
+            u8::from_str_radix(&trimmed[3..5], 16),
+            u8::from_str_radix(&trimmed[5..7], 16),
+        )
+    {
+        return Color::Rgb(r, g, b);
+    }
+    ARCH_CYAN
+}
+
+pub fn render(frame: &mut Frame, state: &AppState) {
+    let accent = parse_hex_color(&state.config.theme_accent);
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(ARCH_BG)), area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    topbar::render(frame, chunks[0], state, accent);
+
+    match state.active_view {
+        ActiveView::Workstation => workstation::render(frame, chunks[1], state, accent),
+        ActiveView::Workflows => render_placeholder_view(
+            frame,
+            chunks[1],
+            accent,
+            "[F2] Custom Workflows",
+            "Load TOML workflow presets from ./workspaces/*.toml or ~/.config/colab-tui/workspaces/*.toml (Phase 3).",
+        ),
+        ActiveView::Assistant => render_placeholder_view(
+            frame,
+            chunks[1],
+            accent,
+            "[F3] Custom LLM Agents",
+            "Load OpenAI-compatible SSE agent profiles from ./workspaces/agents/*.toml (Phase 4).",
+        ),
+        ActiveView::Metrics => metrics::render(frame, chunks[1], state, accent),
+    }
+
+    render_footer(frame, chunks[2], state, accent);
+}
+
+fn render_placeholder_view(
+    frame: &mut Frame,
+    area: Rect,
+    accent: Color,
+    title: &str,
+    message: &str,
+) {
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(accent));
+    let widget = Paragraph::new(message).block(block);
+    frame.render_widget(widget, area);
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
+    let text = match &state.input_mode {
+        InputMode::Normal => format!(
+            " [F1-F4/1-4] Switch View | [j/k] Select | [/] Filter | [r] Refresh | [q] Stop & Quit | Status: {}",
+            state.status_banner
+        ),
+        InputMode::FilterLogs => format!(
+            " Filter logs (/): {}_  [Enter] Apply  [Esc] Cancel",
+            state.input_buffer
+        ),
+        InputMode::RunScriptPath => format!(
+            " Run local .py/.sh path: {}_  [Enter] Run  [Esc] Cancel",
+            state.input_buffer
+        ),
+        InputMode::UploadLocalPath => format!(
+            " Upload local file to /content/: {}_  [Enter] Upload  [Esc] Cancel",
+            state.input_buffer
+        ),
+        InputMode::DownloadRemotePath => format!(
+            " Download remote /content/... path: {}_  [Enter] Download  [Esc] Cancel",
+            state.input_buffer
+        ),
+        InputMode::CustomTunnelPort => format!(
+            " Forward 127.0.0.1:<port>: {}_  [Enter] Toggle  [Esc] Cancel",
+            state.input_buffer
+        ),
+    };
+
+    let style = if state.input_mode == InputMode::Normal {
+        Style::default().fg(Color::Gray)
+    } else {
+        Style::default().fg(accent).add_modifier(Modifier::BOLD)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray));
+    frame.render_widget(Paragraph::new(text).style(style).block(block), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use crate::colab::parser::{GpuMetrics, KernelState, SessionInfo, UsageTelemetry};
+    use crate::config::AppConfig;
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn parse_hex_color_falls_back_to_arch_cyan() {
+        assert_eq!(parse_hex_color("#1793D1"), Color::Rgb(0x17, 0x93, 0xD1));
+        assert_eq!(parse_hex_color("invalid"), Color::Rgb(0x17, 0x93, 0xD1));
+    }
+
+    #[test]
+    fn topbar_renders_cu_balance_gpu_and_watchdog() {
+        let mut state = AppState::new(AppConfig::default());
+        state.usage = Some(UsageTelemetry {
+            balance_cu: 421.60,
+            usage_rate_per_hr: 1.50,
+            active_assignments: 1,
+        });
+        state.active_session = Some("t4-work".to_owned());
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| render(f, &state)).expect("draw");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("421.60"));
+        assert!(text.contains("t4-work"));
+    }
+
+    #[test]
+    fn workstation_view_renders_gpu_tiers_and_port_forwards() {
+        let mut state = AppState::new(AppConfig::default());
+        state.active_tunnel_ports = vec![8000];
+        let backend = TestBackend::new(120, 35);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| render(f, &state)).expect("draw");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Workstation"));
+        assert!(text.contains("8000"));
+        assert!(text.contains("G4"));
+    }
+
+    #[test]
+    fn metrics_view_renders_billing_gauges_and_orphan_sessions() {
+        let mut state = AppState::new(AppConfig::default());
+        state.active_view = crate::app::ActiveView::Metrics;
+        state.gpu_metrics = Some(GpuMetrics {
+            name: "Tesla T4".to_owned(),
+            vram_used_mib: 4096,
+            vram_total_mib: 15360,
+            utilization_pct: 42,
+            temperature_c: 55,
+            power_draw_w: Some(32.5),
+        });
+        state.sessions = vec![SessionInfo {
+            name: "orphan-l4".to_owned(),
+            runtime_id: "gpu-l4-123".to_owned(),
+            hardware: "L4".to_owned(),
+            shape: "Standard".to_owned(),
+            variant: "GPU".to_owned(),
+            status: KernelState::Idle,
+        }];
+        let backend = TestBackend::new(120, 35);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| render(f, &state)).expect("draw");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Tesla T4"));
+        assert!(text.contains("orphan-l4"));
+    }
+}

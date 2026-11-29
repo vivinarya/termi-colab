@@ -1,6 +1,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod files;
 pub mod parser;
+pub mod tunnel;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};

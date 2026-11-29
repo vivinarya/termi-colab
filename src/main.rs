@@ -1,20 +1,325 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
-use colab_tui::config::{AppConfig, RuntimeSecrets, resolve_colab_binary};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use tokio::sync::{Mutex, mpsc};
+
+use colab_tui::app::{AppCommand, AppEvent, AppState};
+use colab_tui::colab::files::{
+    build_download_args, build_drivemount_args, build_interactive_ssh_args, build_remote_bash_args,
+    build_upload_args, run_colab_command,
+};
+use colab_tui::colab::tunnel::{TunnelManager, TunnelSpec};
+use colab_tui::colab::{ColabRunner, RealColabRunner, build_exec_file_args};
+use colab_tui::config::{AppConfig, resolve_colab_binary};
 use colab_tui::security::init_redacting_tracing;
+use colab_tui::ui;
+use colab_tui::watchdog::{ActiveSessionTracker, install_panic_stop_hook};
 
 fn main() -> Result<()> {
     init_redacting_tracing();
     let cfg = AppConfig::load_default()?;
-    let _secrets = RuntimeSecrets::from_env();
     let colab_bin = resolve_colab_binary(cfg.colab_bin.as_deref());
+    let tracker = ActiveSessionTracker::default();
+    install_panic_stop_hook(colab_bin.clone(), tracker.clone());
 
-    tracing::info!(
-        accent = %cfg.theme_accent,
-        gpu = ?cfg.default_gpu,
-        colab_bin = %colab_bin.display(),
-        "colab-tui Phase 0 baseline initialized"
+    let rt = tokio::runtime::Runtime::new()?;
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let runner = Arc::new(RealColabRunner::new(colab_bin.clone()));
+    let tunnels = Arc::new(Mutex::new(TunnelManager::new()));
+
+    let mut state = AppState::new(cfg);
+    spawn_command(
+        rt.handle(),
+        AppCommand::RefreshTelemetry,
+        runner.clone(),
+        tunnels.clone(),
+        colab_bin.clone(),
+        tracker.clone(),
+        tx.clone(),
     );
-    Ok(())
+
+    let res: std::io::Result<()> = ratatui::run(|terminal| {
+        let mut last_poll = Instant::now();
+        loop {
+            while let Ok(ev) = rx.try_recv() {
+                state.apply_event(ev, Instant::now());
+            }
+
+            let now = Instant::now();
+            if let Some(session) = state.watchdog.should_shutdown(now).map(str::to_owned) {
+                state.push_log(&format!("Idle watchdog expired; stopping '{session}'..."));
+                state.should_quit = true;
+                spawn_command(
+                    rt.handle(),
+                    AppCommand::CloseAllTunnels,
+                    runner.clone(),
+                    tunnels.clone(),
+                    colab_bin.clone(),
+                    tracker.clone(),
+                    tx.clone(),
+                );
+                spawn_command(
+                    rt.handle(),
+                    AppCommand::StopSession { session },
+                    runner.clone(),
+                    tunnels.clone(),
+                    colab_bin.clone(),
+                    tracker.clone(),
+                    tx.clone(),
+                );
+            }
+
+            if last_poll.elapsed() >= Duration::from_secs(15) {
+                last_poll = Instant::now();
+                spawn_command(
+                    rt.handle(),
+                    AppCommand::RefreshTelemetry,
+                    runner.clone(),
+                    tunnels.clone(),
+                    colab_bin.clone(),
+                    tracker.clone(),
+                    tx.clone(),
+                );
+            }
+
+            terminal.draw(|frame| ui::render(frame, &state))?;
+            if state.should_quit {
+                break Ok(());
+            }
+
+            if event::poll(Duration::from_millis(100))?
+                && let Event::Key(key) = event::read()?
+            {
+                let cmds = if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    state.trigger_quit()
+                } else {
+                    state.handle_key(key, Instant::now())
+                };
+
+                for cmd in cmds {
+                    if let AppCommand::OpenInteractiveSsh { session } = cmd {
+                        run_interactive_ssh(terminal, &colab_bin, &session, &mut state);
+                    } else {
+                        spawn_command(
+                            rt.handle(),
+                            cmd,
+                            runner.clone(),
+                            tunnels.clone(),
+                            colab_bin.clone(),
+                            tracker.clone(),
+                            tx.clone(),
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    rt.block_on(async {
+        tunnels.lock().await.close_all().await;
+        if let Some(session) = tracker.get() {
+            let _ = runner.stop_session(&session).await;
+        }
+    });
+
+    res.map_err(Into::into)
+}
+
+fn run_interactive_ssh(
+    terminal: &mut ratatui::DefaultTerminal,
+    colab_bin: &Path,
+    session: &str,
+    state: &mut AppState,
+) {
+    let Ok(args) = build_interactive_ssh_args(session) else {
+        state.push_log("Invalid session name for SSH.");
+        return;
+    };
+
+    let _ = disable_raw_mode();
+    let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+
+    let status = std::process::Command::new(colab_bin)
+        .args(&args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+
+    let _ = execute!(std::io::stdout(), EnterAlternateScreen);
+    let _ = enable_raw_mode();
+    let _ = terminal.clear();
+
+    match status {
+        Ok(s) => state.push_log(&format!("Interactive SSH exited with status: {s}")),
+        Err(e) => state.push_log(&format!("Interactive SSH failed: {e}")),
+    }
+}
+
+fn spawn_command(
+    handle: &tokio::runtime::Handle,
+    cmd: AppCommand,
+    runner: Arc<RealColabRunner>,
+    tunnels: Arc<Mutex<TunnelManager>>,
+    colab_bin: PathBuf,
+    tracker: ActiveSessionTracker,
+    tx: mpsc::UnboundedSender<AppEvent>,
+) {
+    handle.spawn(async move {
+        match cmd {
+            AppCommand::RefreshTelemetry => {
+                if let Ok(u) = runner.usage().await {
+                    let _ = tx.send(AppEvent::UsageUpdated(u));
+                }
+                if let Ok(s) = runner.sessions().await {
+                    let _ = tx.send(AppEvent::SessionsUpdated(s));
+                }
+                if let Some(session) = tracker.get() {
+                    if let Ok(g) = runner.gpu_metrics(&session).await {
+                        let _ = tx.send(AppEvent::GpuMetricsUpdated(g));
+                    }
+                    if let Ok(vm) = runner.vm_stats(&session).await {
+                        let _ = tx.send(AppEvent::VmStatsUpdated(vm));
+                    }
+                }
+            }
+            AppCommand::ProvisionSession { gpu, high_mem } => {
+                let name = format!(
+                    "colab-{}",
+                    gpu.as_colab_flag().unwrap_or("cpu").to_lowercase()
+                );
+                match runner.new_session(&name, gpu, high_mem).await {
+                    Ok(_) => {
+                        tracker.set(Some(name.clone()));
+                        let _ = tx.send(AppEvent::SessionProvisioned(name));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::StopSession { session } | AppCommand::KillOrphanSession { session } => {
+                match runner.stop_session(&session).await {
+                    Ok(_) => {
+                        if tracker.get().as_deref() == Some(session.as_str()) {
+                            tracker.set(None);
+                        }
+                        let _ = tx.send(AppEvent::SessionStopped(session));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::ToggleTunnel { session, port } => {
+                let mut mgr = tunnels.lock().await;
+                let res = if mgr.is_open(port) {
+                    mgr.close(port).await
+                } else {
+                    mgr.open(
+                        &colab_bin,
+                        TunnelSpec {
+                            session,
+                            local_port: port,
+                            remote_port: port,
+                        },
+                    )
+                    .await
+                };
+                match res {
+                    Ok(()) => {
+                        let _ = tx.send(AppEvent::TunnelsUpdated(mgr.active_ports()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::CloseAllTunnels => {
+                let mut mgr = tunnels.lock().await;
+                mgr.close_all().await;
+                let _ = tx.send(AppEvent::TunnelsUpdated(mgr.active_ports()));
+            }
+            AppCommand::MountDrive { session } => match build_drivemount_args(&session, None) {
+                Ok(args) => match run_colab_command(&colab_bin, args).await {
+                    Ok(out) => {
+                        let _ = tx.send(AppEvent::LogLine(out.stdout));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                }
+            },
+            AppCommand::RunScript { session, path } => {
+                let res = if path.ends_with(".sh") {
+                    build_remote_bash_args(&session, &path)
+                } else {
+                    build_exec_file_args(&session, Path::new(&path))
+                };
+                match res {
+                    Ok(args) => match run_colab_command(&colab_bin, args).await {
+                        Ok(out) => {
+                            let _ = tx.send(AppEvent::LogLine(out.stdout));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::UploadFile {
+                session,
+                local,
+                remote,
+            } => match build_upload_args(&session, Path::new(&local), &remote) {
+                Ok(args) => match run_colab_command(&colab_bin, args).await {
+                    Ok(out) => {
+                        let _ = tx.send(AppEvent::LogLine(out.stdout));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                }
+            },
+            AppCommand::DownloadFile {
+                session,
+                remote,
+                local,
+            } => match build_download_args(&session, &remote, Path::new(&local)) {
+                Ok(args) => match run_colab_command(&colab_bin, args).await {
+                    Ok(out) => {
+                        let _ = tx.send(AppEvent::LogLine(out.stdout));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                }
+            },
+            AppCommand::OpenInteractiveSsh { .. } => {}
+        }
+    });
 }
