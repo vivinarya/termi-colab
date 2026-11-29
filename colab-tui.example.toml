@@ -1,0 +1,26 @@
+# colab-tui user configuration template
+# Copy to ./colab-tui.toml or ~/.config/colab-tui/config.toml
+
+# Accent color in #RRGGBB hex format (default: Arch Linux cyan)
+theme_accent = "#1793D1"
+
+# Default hardware tier: cpu | t4 | l4 | a100 | g4
+default_gpu = "t4"
+
+# Request high-RAM machine shape when supported by the selected GPU
+high_mem = false
+
+# Automatic colab stop idle timeout in minutes (1..=120)
+idle_timeout_mins = 15
+
+# Default local/remote ports offered for quick SSH forwarding (127.0.0.1 only)
+default_port_forwards = [8000, 11434, 8888, 6006]
+
+# Directories scanned for [F2] workflow TOMLs and [F3] agent TOMLs
+workspace_dirs = ["./workspaces", "~/.config/colab-tui/workspaces"]
+
+# Explicit HTTPS allowlist for non-loopback API requests (SSRF protection)
+allowed_https_hosts = ["api.github.com"]
+
+# Optional explicit path to the `colab` executable (auto-detected if omitted)
+# colab_bin = "C:\\Users\\vivin\\.local\\bin\\colab.exe"

@@ -1,0 +1,35 @@
+# Private local workspaces (Braess research & personal 5-agent assistant)
+workspaces/
+braess/
+*braess*
+assistant/
+agents/
+python/
+instructions_plan/
+hotpot_*.json
+*.jsonl
+
+# Rust build artifacts
+target/
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Secrets, OAuth configs & local state
+.env
+.env.*
+*.pem
+*.key
+*oauth*.json
+sessions.json
+logs/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db

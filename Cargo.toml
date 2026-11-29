@@ -1,0 +1,21 @@
+[package]
+name = "colab-tui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Arch-style Rust TUI for general-purpose Google Colab GPU control, live telemetry, and customizable workflows"
+
+[dependencies]
+anyhow = "1"
+futures-util = "0.3"
+ratatui = "0.30.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
