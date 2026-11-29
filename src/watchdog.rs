@@ -8,6 +8,7 @@ use crate::security::validate_session_name;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchdogStatus {
+    Disabled,
     NoSession,
     Active { remaining_secs: u64 },
     Warning { remaining_secs: u64 },
@@ -52,7 +53,14 @@ impl IdleWatchdog {
         self.last_activity = now;
     }
 
+    pub fn set_timeout_mins(&mut self, timeout_mins: u64) {
+        self.timeout = Duration::from_secs(timeout_mins.saturating_mul(60));
+    }
+
     pub fn evaluate(&self, now: Instant) -> WatchdogStatus {
+        if self.timeout.is_zero() {
+            return WatchdogStatus::Disabled;
+        }
         let Some(session) = &self.active_session else {
             return WatchdogStatus::NoSession;
         };
@@ -74,6 +82,9 @@ impl IdleWatchdog {
     }
 
     pub fn should_shutdown(&self, now: Instant) -> Option<&str> {
+        if self.timeout.is_zero() {
+            return None;
+        }
         let session = self.active_session.as_deref()?;
         if now.saturating_duration_since(self.last_activity) >= self.timeout {
             Some(session)
@@ -183,5 +194,22 @@ mod tests {
             WatchdogStatus::NoSession
         );
         assert_eq!(wd.should_shutdown(start + Duration::from_secs(5000)), None);
+    }
+
+    #[test]
+    fn watchdog_disabled_when_timeout_is_zero() {
+        let start = Instant::now();
+        let mut wd = IdleWatchdog::with_now(Duration::from_secs(900), start);
+        wd.attach_session("l4-work".to_owned(), start);
+        wd.set_timeout_mins(0);
+
+        assert_eq!(
+            wd.evaluate(start + Duration::from_secs(36_000)),
+            WatchdogStatus::Disabled
+        );
+        assert_eq!(
+            wd.should_shutdown(start + Duration::from_secs(36_000)),
+            None
+        );
     }
 }

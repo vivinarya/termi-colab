@@ -38,7 +38,7 @@ pub enum ConfigError {
     #[error("invalid theme_accent '{0}': expected #RRGGBB hex color")]
     InvalidThemeAccent(String),
 
-    #[error("invalid idle_timeout_mins {0}: must be in 1..=120")]
+    #[error("invalid idle_timeout_mins {0}: must be 0 (OFF) or 1..=360")]
     InvalidIdleTimeout(u64),
 
     #[error("invalid profile_name '{0}': must be 1..=32 ASCII chars")]
@@ -122,7 +122,7 @@ impl AppConfig {
         if !is_valid_hex_color(&self.theme_accent) {
             return Err(ConfigError::InvalidThemeAccent(self.theme_accent.clone()));
         }
-        if !(1..=120).contains(&self.idle_timeout_mins) {
+        if self.idle_timeout_mins > 360 {
             return Err(ConfigError::InvalidIdleTimeout(self.idle_timeout_mins));
         }
         for &port in &self.default_port_forwards {
@@ -446,9 +446,13 @@ mod tests {
 
         cfg.theme_accent = "#1793D1".to_owned();
         cfg.idle_timeout_mins = 0;
+        assert!(cfg.validate().is_ok());
+        cfg.idle_timeout_mins = 360;
+        assert!(cfg.validate().is_ok());
+        cfg.idle_timeout_mins = 361;
         assert!(matches!(
             cfg.validate(),
-            Err(ConfigError::InvalidIdleTimeout(0))
+            Err(ConfigError::InvalidIdleTimeout(361))
         ));
     }
 

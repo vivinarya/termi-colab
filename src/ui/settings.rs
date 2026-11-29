@@ -153,7 +153,11 @@ fn render_preferences_panel(frame: &mut Frame, area: Rect, state: &AppState, the
         ),
         (
             "Idle Auto-Stop",
-            format!("{} min", state.config.idle_timeout_mins),
+            if state.config.idle_timeout_mins == 0 {
+                "OFF (disabled)".to_owned()
+            } else {
+                format!("{} min", state.config.idle_timeout_mins)
+            },
         ),
         (
             "Splash on Launch",

@@ -181,6 +181,7 @@ pub struct AppState {
     pub selected_gpu_idx: usize,
     pub selected_port_idx: usize,
     pub high_mem: bool,
+    pub provisioning_in_flight: bool,
     pub active_session: Option<String>,
     pub usage: Option<UsageTelemetry>,
     pub baseline_cu: Option<f64>,
@@ -256,6 +257,7 @@ impl AppState {
             selected_gpu_idx,
             selected_port_idx: 0,
             high_mem,
+            provisioning_in_flight: false,
             active_session: None,
             usage: None,
             baseline_cu: None,
@@ -793,16 +795,18 @@ impl AppState {
                 Vec::new()
             }
             (ActiveView::Workstation, KeyCode::Char('p')) => {
-                if let Some(existing) = self.active_session.clone() {
+                if self.active_session.is_some() || self.provisioning_in_flight {
                     self.status_banner =
-                        format!("Already connected to '{existing}' — press [x] to stop first");
-                    self.push_log(&format!(
-                        "Session '{existing}' is already active — press [s] for SSH, [e] to run a script, or [x] to stop it first."
-                    ));
+                        "Already running an instance — wait or press [x] in [F1] to stop"
+                            .to_owned();
+                    self.push_log(
+                        "Already running an instance — wait for it to finish or press [x] in [F1] to stop it first.",
+                    );
                     return Vec::new();
                 }
                 let gpu = self.selected_gpu();
                 let high_mem = self.high_mem;
+                self.provisioning_in_flight = true;
                 self.status_banner = format!("Provisioning {gpu:?}...");
                 self.push_log(&format!(
                     "Provisioning Colab {gpu:?} VM (high-mem: {}) — this may take 15-45s...",
@@ -953,18 +957,19 @@ impl AppState {
                 Vec::new()
             }
             (ActiveView::Workflows, KeyCode::Enter) => {
-                if self.active_session.is_some()
-                    || self.status_banner.starts_with("Launching ")
-                    || self.status_banner.starts_with("Provisioning ")
-                {
+                if self.active_session.is_some() || self.provisioning_in_flight {
                     self.status_banner =
-                        "A session/workflow is already active — wait or press [x] in [F1]"
+                        "Already running an instance — wait or press [x] in [F1] to stop"
                             .to_owned();
+                    self.push_log(
+                        "Already running an instance — wait for it to finish or press [x] in [F1] to stop it first.",
+                    );
                     return Vec::new();
                 }
                 self.selected_workflow()
                     .cloned()
                     .map(|manifest| {
+                        self.provisioning_in_flight = true;
                         self.status_banner = format!("Launching {}...", manifest.name);
                         self.push_log(&format!("Launching workflow '{}'...", manifest.name));
                         vec![AppCommand::LaunchWorkflow {
@@ -1099,7 +1104,7 @@ impl AppState {
         const ACCENTS: [&str; 7] = [
             "#1793D1", "#7DCFFF", "#F4978E", "#F2C57C", "#73DACA", "#BB9AF7", "#F7768E",
         ];
-        const TIMEOUTS: [u64; 5] = [5, 10, 15, 30, 60];
+        const TIMEOUTS: [u64; 10] = [0, 5, 10, 15, 30, 60, 120, 180, 240, 360];
         match self.selected_setting_idx {
             0 => {
                 self.status_banner = "Press [n] or [Enter] to rename User Profile".to_owned();
@@ -1149,6 +1154,8 @@ impl AppState {
                     cur - 1
                 };
                 self.config.idle_timeout_mins = TIMEOUTS[next];
+                self.watchdog
+                    .set_timeout_mins(self.config.idle_timeout_mins);
             }
             _ => {
                 self.config.show_splash_on_start = !self.config.show_splash_on_start;
@@ -1300,12 +1307,14 @@ impl AppState {
                 }
             }
             AppEvent::SessionProvisioned(session) => {
+                self.provisioning_in_flight = false;
                 self.active_session = Some(session.clone());
                 self.watchdog.attach_session(session.clone(), now);
                 self.status_banner = format!("Connected: {session}");
                 self.push_log(&format!("Connected to Colab session '{session}'."));
             }
             AppEvent::SessionStopped(session) => {
+                self.provisioning_in_flight = false;
                 if self.active_session.as_deref() == Some(session.as_str()) {
                     self.active_session = None;
                     self.gpu_metrics = None;
@@ -1375,6 +1384,7 @@ impl AppState {
                 self.push_log_progress(&line);
             }
             AppEvent::ErrorMessage(msg) => {
+                self.provisioning_in_flight = false;
                 let redacted = redact_secrets(&msg);
                 self.status_banner = banner_summary(&redacted);
                 self.push_log(&format!("[ERROR] {redacted}"));
@@ -1587,7 +1597,7 @@ mod tests {
         state.active_session = Some("colab-t4".to_owned());
         let dup_cmds = state.handle_key(key(KeyCode::Char('p')), now);
         assert!(dup_cmds.is_empty());
-        assert!(state.status_banner.contains("Already connected"));
+        assert!(state.status_banner.contains("Already running"));
     }
 
     #[test]
@@ -1794,7 +1804,36 @@ mod tests {
         state.active_session = Some("wf-demo-wf".to_owned());
         let cmds = state.handle_key(key(KeyCode::Enter), Instant::now());
         assert!(cmds.is_empty());
-        assert!(state.status_banner.contains("already active"));
+        assert!(state.status_banner.contains("Already running an instance"));
+
+        state.active_session = None;
+        state.provisioning_in_flight = false;
+        let first = state.handle_key(key(KeyCode::Enter), Instant::now());
+        assert_eq!(first.len(), 1);
+        assert!(state.provisioning_in_flight);
+        let second = state.handle_key(key(KeyCode::Enter), Instant::now());
+        assert!(second.is_empty());
+        assert!(state.status_banner.contains("Already running an instance"));
+    }
+
+    #[test]
+    fn settings_idle_timer_cycles_to_off_and_360_minutes() {
+        let mut state = AppState::new(AppConfig::default());
+        state.active_view = ActiveView::Settings;
+        state.selected_setting_idx = 4;
+        let now = Instant::now();
+
+        for _ in 0..7 {
+            state.handle_key(key(KeyCode::Right), now);
+        }
+        assert_eq!(state.config.idle_timeout_mins, 0);
+        assert_eq!(
+            state.watchdog.evaluate(now),
+            crate::watchdog::WatchdogStatus::Disabled
+        );
+
+        state.handle_key(key(KeyCode::Left), now);
+        assert_eq!(state.config.idle_timeout_mins, 360);
     }
 
     #[test]

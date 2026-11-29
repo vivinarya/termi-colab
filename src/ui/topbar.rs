@@ -35,6 +35,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     };
 
     let (wd_text, wd_color) = match state.watchdog.evaluate(Instant::now()) {
+        WatchdogStatus::Disabled => ("OFF".to_owned(), theme.warn),
         WatchdogStatus::NoSession => ("--".to_owned(), theme.muted),
         WatchdogStatus::Active { remaining_secs } => (
             format!("{:02}:{:02}", remaining_secs / 60, remaining_secs % 60),
