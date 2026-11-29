@@ -456,6 +456,7 @@ mod tests {
     fn runtime_secrets_masks_debug_output() {
         let secrets = RuntimeSecrets {
             github_token: Some("ghp_super_secret_token_1234567890".to_owned()),
+            ..RuntimeSecrets::default()
         };
         let rendered = format!("{secrets:?}");
         assert!(!rendered.contains("ghp_super_secret_token"));

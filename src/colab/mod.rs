@@ -94,6 +94,21 @@ pub fn build_stop_args(session: &str) -> Result<Vec<String>, SecurityError> {
     Ok(vec!["stop".to_owned(), "-s".to_owned(), session.to_owned()])
 }
 
+pub fn unique_session_name(base: &str) -> String {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 100_000)
+        .unwrap_or(0);
+    let clean: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(56)
+        .collect();
+    let trimmed = clean.trim_matches(|c| c == '-' || c == '_');
+    let prefix = if trimmed.is_empty() { "colab" } else { trimmed };
+    format!("{prefix}-{suffix:05}")
+}
+
 pub fn build_exec_file_args(session: &str, script: &Path) -> Result<Vec<String>, SecurityError> {
     let session = validate_session_name(session)?;
     let validated = validate_local_path(script)?;
@@ -371,5 +386,12 @@ mod tests {
             vec!["stop", "-s", "smoke-test"]
         );
         assert!(build_stop_args("bad;cmd").is_err());
+    }
+
+    #[test]
+    fn unique_session_name_is_valid_and_bounded() {
+        let name = unique_session_name(&"wf-very-long-workflow-identifier-".repeat(3));
+        assert!(name.len() <= 64);
+        assert!(validate_session_name(&name).is_ok());
     }
 }

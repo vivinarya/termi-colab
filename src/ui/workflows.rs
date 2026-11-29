@@ -10,9 +10,10 @@ use crate::app::AppState;
 use crate::ui::Theme;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let left_w = 44.min(area.width.saturating_mul(45) / 100).max(28);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(44), Constraint::Min(40)])
+        .constraints([Constraint::Length(left_w), Constraint::Min(28)])
         .split(area);
 
     let left = Layout::default()
@@ -270,7 +271,8 @@ fn render_progress_panel(frame: &mut Frame, area: Rect, state: &AppState, theme:
                 .fg(theme.accent_soft)
                 .add_modifier(Modifier::BOLD),
         ));
-        let start = state.logs.len().saturating_sub(10);
+        let max_lines = (rows[1].height.saturating_sub(5) as usize).max(4);
+        let start = state.logs.len().saturating_sub(max_lines);
         for line in &state.logs[start..] {
             metric_lines.push(Line::styled(
                 format!(" {line}"),

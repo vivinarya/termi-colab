@@ -1055,7 +1055,7 @@ impl AppState {
                 self.push_log("Installing/updating google-colab-cli via uv...");
                 vec![AppCommand::InstallColabCli]
             }
-            (ActiveView::Settings, KeyCode::Char('k')) => {
+            (ActiveView::Settings, KeyCode::Char('a')) => {
                 self.input_mode = InputMode::EditOpenAiKey;
                 self.input_buffer.clear();
                 Vec::new()
@@ -1278,7 +1278,7 @@ impl AppState {
                 if self.baseline_cu.is_none() {
                     self.baseline_cu = Some(usage.balance_cu);
                 }
-                if self.status_banner == "Refreshing telemetry..." {
+                if self.status_banner.starts_with("Refreshing telemetry") {
                     self.status_banner = format!("Refreshed ({:.2} CU)", usage.balance_cu);
                 }
                 self.usage = Some(usage);
@@ -1574,6 +1574,15 @@ mod tests {
         let r_cmds = state.handle_key(key(KeyCode::Char('r')), now);
         assert_eq!(r_cmds, vec![AppCommand::RefreshTelemetry { silent: false }]);
         assert_eq!(state.status_banner, "Refreshing telemetry & workspaces...");
+        state.apply_event(
+            AppEvent::UsageUpdated(UsageTelemetry {
+                balance_cu: 421.43,
+                usage_rate_per_hr: 0.0,
+                active_assignments: 0,
+            }),
+            now,
+        );
+        assert_eq!(state.status_banner, "Refreshed (421.43 CU)");
 
         state.active_session = Some("colab-t4".to_owned());
         let dup_cmds = state.handle_key(key(KeyCode::Char('p')), now);
@@ -1822,7 +1831,7 @@ mod tests {
         state.active_view = ActiveView::Settings;
         let now = Instant::now();
 
-        state.handle_key(key(KeyCode::Char('k')), now);
+        state.handle_key(key(KeyCode::Char('a')), now);
         assert_eq!(state.input_mode, InputMode::EditOpenAiKey);
         for c in "sk-test1234abcd".chars() {
             state.handle_key(key(KeyCode::Char(c)), now);
@@ -1830,7 +1839,9 @@ mod tests {
         let cmds = state.handle_key(key(KeyCode::Enter), now);
         assert_eq!(
             cmds,
-            vec![AppCommand::SaveOpenAiKey(Some("sk-test1234abcd".to_owned()))]
+            vec![AppCommand::SaveOpenAiKey(Some(
+                "sk-test1234abcd".to_owned()
+            ))]
         );
         assert_eq!(state.openai_key_display, "Set (••••abcd)");
 

@@ -89,4 +89,3 @@ cargo clippy --all-targets -- -D warnings
 cargo test --locked
 cargo audit
 cargo deny check
-```

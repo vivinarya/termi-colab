@@ -173,6 +173,15 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
                 InputMode::CreateWorkflow => "New workflow (id|gpu|script|auto_stop y/n):",
                 InputMode::CreateAgent => "New agent (id|doc_or_prompt|approval y/n):",
                 InputMode::EditProfileName => "User profile name:",
+                InputMode::EditOpenAiKey => "OpenAI API Key (empty to clear):",
+                InputMode::EditOpenAiEndpoint => "OpenAI Endpoint URL (empty for default):",
+                InputMode::EditHfToken => "HuggingFace Token (empty to clear):",
+            };
+            let is_secret = matches!(mode, InputMode::EditOpenAiKey | InputMode::EditHfToken);
+            let display_buf = if is_secret {
+                "•".repeat(state.input_buffer.chars().count())
+            } else {
+                state.input_buffer.clone()
             };
             let hint = if state.input_buffer.is_empty() {
                 match mode {
@@ -180,6 +189,9 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
                     InputMode::DownloadRemotePath => " (e.g. out.csv or /content/out.csv)",
                     InputMode::RunScriptPath => " (local .py or /content/*.sh)",
                     InputMode::CustomTunnelPort => " (e.g. 8080)",
+                    InputMode::EditOpenAiEndpoint => {
+                        " (e.g. https://api.openai.com/v1/chat/completions)"
+                    }
                     _ => "",
                 }
             } else {
@@ -194,7 +206,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!(" {label} {}_ ", state.input_buffer),
+                    format!(" {label} {display_buf}_ "),
                     Style::default()
                         .bg(theme.surface)
                         .fg(theme.text)
@@ -369,7 +381,8 @@ mod tests {
         terminal.draw(|f| render(f, &state)).expect("draw");
         let text = buffer_text(&terminal);
         assert!(text.contains("Google Colab Auth"));
-        assert!(text.contains("Google OAuth Login"));
+        assert!(text.contains("[l] OAuth"));
+        assert!(text.contains("OpenAI API Key"));
         assert!(text.contains("Theme Accent"));
         assert!(text.contains("#1793D1"));
     }

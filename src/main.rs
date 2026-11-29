@@ -16,12 +16,14 @@ use tokio::sync::{Mutex, mpsc};
 use colab_tui::app::{AppCommand, AppEvent, AppState};
 use colab_tui::colab::files::{
     build_download_args, build_drivemount_args, build_interactive_ssh_args, build_remote_bash_args,
-    build_upload_args, run_colab_command, run_colab_command_streaming,
+    build_upload_args, run_colab_command, run_colab_command_streaming_cr,
     run_colab_command_streaming_with_env,
 };
 use colab_tui::colab::tunnel::{TunnelManager, TunnelSpec};
-use colab_tui::colab::{ColabRunner, RealColabRunner, build_exec_file_args, build_new_args};
-use colab_tui::config::{AppConfig, resolve_colab_binary};
+use colab_tui::colab::{
+    ColabRunner, RealColabRunner, build_exec_file_args, build_new_args, unique_session_name,
+};
+use colab_tui::config::{AppConfig, RuntimeSecrets, resolve_colab_binary};
 use colab_tui::security::init_redacting_tracing;
 use colab_tui::ui;
 use colab_tui::watchdog::{ActiveSessionTracker, install_panic_stop_hook};
@@ -35,6 +37,7 @@ struct WorkerCtx {
     colab_bin: PathBuf,
     tracker: ActiveSessionTracker,
     allowed_https_hosts: Vec<String>,
+    secrets: Arc<Mutex<RuntimeSecrets>>,
     tx: mpsc::UnboundedSender<AppEvent>,
     drive_mount_tx: mpsc::UnboundedSender<DriveMountReq>,
 }
@@ -75,12 +78,14 @@ fn main() -> Result<()> {
     let (drive_mount_tx, mut drive_mount_rx) = mpsc::unbounded_channel::<DriveMountReq>();
     let runner = Arc::new(RealColabRunner::new(colab_bin.clone()));
     let tunnels = Arc::new(Mutex::new(TunnelManager::new()));
+    let secrets = Arc::new(Mutex::new(RuntimeSecrets::load_with_env()));
     let ctx = WorkerCtx {
         runner: runner.clone(),
         tunnels: tunnels.clone(),
         colab_bin: colab_bin.clone(),
         tracker: tracker.clone(),
         allowed_https_hosts: cfg.allowed_https_hosts.clone(),
+        secrets,
         tx,
         drive_mount_tx,
     };
@@ -316,6 +321,7 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
         colab_bin,
         tracker,
         allowed_https_hosts,
+        secrets,
         tx,
         drive_mount_tx,
     } = ctx.clone();
@@ -359,10 +365,11 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                 }
             }
             AppCommand::ProvisionSession { gpu, high_mem } => {
-                let name = format!(
+                let base = format!(
                     "colab-{}",
                     gpu.as_colab_flag().unwrap_or("cpu").to_lowercase()
                 );
+                let name = unique_session_name(&base);
                 match build_new_args(&name, gpu, high_mem) {
                     Ok(args) => {
                         let tx_line = tx.clone();
@@ -507,9 +514,19 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                 match res {
                     Ok(args) => {
                         let tx_line = tx.clone();
-                        if let Err(e) = run_colab_command_streaming(&colab_bin, args, move |line| {
-                            let _ = tx_line.send(AppEvent::LogLine(line));
-                        })
+                        if let Err(e) = run_colab_command_streaming_cr(
+                            &colab_bin,
+                            args,
+                            &[],
+                            move |line, is_cr| {
+                                let ev = if is_cr {
+                                    AppEvent::LogProgressLine(line)
+                                } else {
+                                    AppEvent::LogLine(line)
+                                };
+                                let _ = tx_line.send(ev);
+                            },
+                        )
                         .await
                         {
                             let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
@@ -572,7 +589,7 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                 manifest,
                 selected_options,
             } => {
-                let session = format!("wf-{}", manifest.id);
+                let session = unique_session_name(&format!("wf-{}", manifest.id));
                 let _ = tx.send(AppEvent::LogLine(format!(
                     "Provisioning {:?} session '{session}' for workflow '{}'...",
                     manifest.gpu, manifest.name
@@ -622,23 +639,38 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                                     "-s".to_owned(),
                                     session.clone(),
                                     "--".to_owned(),
-                                    "python3".to_owned(),
-                                    manifest.remote_script.clone(),
                                 ];
+                                if let Some(hf) = secrets.lock().await.hf_token().map(str::to_owned)
+                                {
+                                    ssh_args.push("env".to_owned());
+                                    ssh_args.push(format!("HF_TOKEN={hf}"));
+                                }
+                                ssh_args.push("python3".to_owned());
+                                ssh_args.push(manifest.remote_script.clone());
                                 ssh_args.extend(wf_args);
                                 let tx_line = tx.clone();
-                                if let Err(e) =
-                                    run_colab_command_streaming(&colab_bin, ssh_args, move |line| {
-                                        if let Some(ev) =
-                                            colab_tui::workflows::progress::parse_progress_line(
-                                                &line,
-                                            )
+                                if let Err(e) = run_colab_command_streaming_cr(
+                                    &colab_bin,
+                                    ssh_args,
+                                    &[],
+                                    move |line, is_cr| {
+                                        if !is_cr
+                                            && let Some(ev) =
+                                                colab_tui::workflows::progress::parse_progress_line(
+                                                    &line,
+                                                )
                                         {
                                             let _ = tx_line.send(AppEvent::WorkflowProgress(ev));
                                         }
-                                        let _ = tx_line.send(AppEvent::LogLine(line));
-                                    })
-                                    .await
+                                        let ev = if is_cr {
+                                            AppEvent::LogProgressLine(line)
+                                        } else {
+                                            AppEvent::LogLine(line)
+                                        };
+                                        let _ = tx_line.send(ev);
+                                    },
+                                )
+                                .await
                                 {
                                     let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
                                 }
@@ -691,9 +723,11 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                         content: user_prompt,
                     },
                 ];
+                let api_key = secrets.lock().await.openai_api_key().map(str::to_owned);
                 if let Err(e) = colab_tui::assistant::sse::stream_chat_completion(
                     &endpoint_url,
                     &allowed_https_hosts,
+                    api_key.as_deref(),
                     &model,
                     &messages,
                     sse_tx,
@@ -734,6 +768,42 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                             cfg.profile_name,
                             path.display()
                         )));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::SaveOpenAiKey(val) => {
+                let path = RuntimeSecrets::user_secrets_path();
+                let mut guard = secrets.lock().await;
+                guard.set_openai_api_key(val.clone());
+                match guard.save_to_path(&path) {
+                    Ok(()) => {
+                        let msg = if val.is_some() {
+                            format!("Saved OpenAI API key to {}", path.display())
+                        } else {
+                            format!("Cleared OpenAI API key in {}", path.display())
+                        };
+                        let _ = tx.send(AppEvent::LogLine(msg));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                }
+            }
+            AppCommand::SaveHfToken(val) => {
+                let path = RuntimeSecrets::user_secrets_path();
+                let mut guard = secrets.lock().await;
+                guard.set_hf_token(val.clone());
+                match guard.save_to_path(&path) {
+                    Ok(()) => {
+                        let msg = if val.is_some() {
+                            format!("Saved HuggingFace token to {}", path.display())
+                        } else {
+                            format!("Cleared HuggingFace token in {}", path.display())
+                        };
+                        let _ = tx.send(AppEvent::LogLine(msg));
                     }
                     Err(e) => {
                         let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));

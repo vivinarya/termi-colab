@@ -146,10 +146,7 @@ async fn stream_reader_lines_and_cr<R: AsyncRead + Unpin>(
     let mut captured = String::new();
     let mut prev_was_cr = false;
 
-    loop {
-        let Ok(n) = reader.read(&mut chunk).await else {
-            break;
-        };
+    while let Ok(n) = reader.read(&mut chunk).await {
         if n == 0 {
             break;
         }

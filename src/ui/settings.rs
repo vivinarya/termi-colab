@@ -10,9 +10,10 @@ use crate::app::AppState;
 use crate::ui::Theme;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let top_h = if area.height < 24 { 10 } else { 11 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(10)])
+        .constraints([Constraint::Length(top_h), Constraint::Min(10)])
         .split(area);
 
     render_auth_panel(frame, rows[0], state, theme);
@@ -32,6 +33,21 @@ fn render_auth_panel(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             theme.warn,
         ),
     };
+    let openai_key_color = if state.openai_key_display.starts_with("Set") {
+        theme.ok
+    } else {
+        theme.muted
+    };
+    let hf_color = if state.hf_token_display.starts_with("Set") {
+        theme.ok
+    } else {
+        theme.muted
+    };
+    let endpoint_display = state
+        .config
+        .openai_base_url
+        .as_deref()
+        .unwrap_or("Default (from agent workspace.toml)");
 
     let lines = vec![
         Line::from(vec![
@@ -49,19 +65,55 @@ fn render_auth_panel(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             ),
         ]),
         Line::from(vec![
+            Span::styled(" OpenAI API Key:    ", Style::default().fg(theme.muted)),
+            Span::styled(
+                state.openai_key_display.as_str(),
+                Style::default().fg(openai_key_color),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" OpenAI Endpoint:   ", Style::default().fg(theme.muted)),
+            Span::styled(endpoint_display, Style::default().fg(theme.text)),
+        ]),
+        Line::from(vec![
+            Span::styled(" HuggingFace Token: ", Style::default().fg(theme.muted)),
+            Span::styled(
+                state.hf_token_display.as_str(),
+                Style::default().fg(hf_color),
+            ),
+        ]),
+        Line::from(vec![
             Span::styled(" GITHUB_TOKEN Env:  ", Style::default().fg(theme.muted)),
             Span::styled(gh_status, Style::default().fg(gh_color)),
         ]),
         Line::from(""),
         Line::from(vec![
             Span::styled(
-                " [l] Google OAuth Login (interactive)   ",
+                " [l] OAuth  ",
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "[i] Install/Update google-colab-cli via uv",
+                "[i] CLI  ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "[a] OpenAI Key  ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "[u] Endpoint  ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "[t] HF Token",
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
@@ -71,7 +123,7 @@ fn render_auth_panel(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
 
     let block = Block::default()
         .title(Line::styled(
-            " [F5] Google Colab Auth & Environment ",
+            " [F5] Google Colab Auth & API Keys ",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),

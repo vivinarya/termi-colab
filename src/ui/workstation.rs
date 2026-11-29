@@ -23,17 +23,27 @@ fn gpu_label(tier: GpuTier, high_mem: bool) -> &'static str {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let left_w = if area.width < 92 {
+        (area.width.saturating_mul(38) / 100).clamp(26, 36)
+    } else {
+        38
+    };
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(38), Constraint::Min(40)])
+        .constraints([Constraint::Length(left_w), Constraint::Min(24)])
         .split(area);
 
+    let (gpu_h, ports_h, act_min) = if area.height < 24 {
+        (7, 7, 4)
+    } else {
+        (9, 9, 6)
+    };
     let left = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(9),
-            Constraint::Length(9),
-            Constraint::Min(6),
+            Constraint::Length(gpu_h),
+            Constraint::Length(ports_h),
+            Constraint::Min(act_min),
         ])
         .split(cols[0]);
 
@@ -194,7 +204,7 @@ fn render_actions(frame: &mut Frame, area: Rect, theme: &Theme) {
             theme.accent,
             " Custom Port",
         ),
-        pair("[←/→]", " Focus GPU/Ports", "", theme.accent, ""),
+        pair("[←/→]", " Focus GPU/Ports/Logs", "", theme.accent, ""),
     ];
     let block = Block::default()
         .title(Line::styled(
@@ -213,8 +223,21 @@ fn render_actions(frame: &mut Frame, area: Rect, theme: &Theme) {
 }
 
 fn render_logs(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let focused = state.workstation_focus == WorkstationFocus::Logs;
     let filtered = state.filtered_logs();
-    let start = state.log_scroll.min(filtered.len());
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let inner_height = area.height.saturating_sub(2).max(1) as usize;
+    let total_visual_lines: usize = filtered
+        .iter()
+        .map(|l| l.chars().count().max(1).div_ceil(inner_width))
+        .sum();
+    let max_scroll = total_visual_lines.saturating_sub(inner_height);
+    let scroll_y = if state.log_follow {
+        max_scroll
+    } else {
+        state.log_scroll.min(max_scroll)
+    };
+
     let lines: Vec<Line> = if filtered.is_empty() {
         vec![
             Line::from(""),
@@ -267,7 +290,7 @@ fn render_logs(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             ]),
         ]
     } else {
-        filtered[start..]
+        filtered
             .iter()
             .map(|line| {
                 let lower = line.to_ascii_lowercase();
@@ -280,9 +303,14 @@ fn render_logs(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                     || lower.contains("saved")
                     || lower.contains("ready")
                     || lower.contains("complete")
+                    || lower.contains("cached")
+                    || lower.contains("[done]")
                 {
                     theme.ok
-                } else if lower.contains("warn") || lower.contains("provision") {
+                } else if lower.contains("warn")
+                    || lower.contains("provision")
+                    || lower.contains("downloading")
+                {
                     theme.warn
                 } else {
                     theme.text
@@ -292,11 +320,19 @@ fn render_logs(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .collect()
     };
 
+    let mode_tag = if state.log_follow {
+        "FOLLOW".to_owned()
+    } else {
+        format!("SCROLL {scroll_y}/{max_scroll}")
+    };
     let title = if state.log_filter.is_empty() {
-        format!(" Live Output ({} lines) ", filtered.len())
+        format!(
+            " Live Output ({} lines) [{mode_tag} | PgUp/PgDn] ",
+            filtered.len()
+        )
     } else {
         format!(
-            " Live Output (filter: '{}', {} lines) ",
+            " Live Output (filter: '{}', {} lines) [{mode_tag}] ",
             state.log_filter,
             filtered.len()
         )
@@ -304,14 +340,22 @@ fn render_logs(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let block = Block::default()
         .title(Line::styled(
             title,
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(if focused { theme.accent } else { theme.text })
+                .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border));
+        .border_style(Style::default().fg(if focused { theme.accent } else { theme.border }));
+    let scroll_u16 = if filtered.is_empty() {
+        0
+    } else {
+        scroll_y.min(u16::MAX as usize) as u16
+    };
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
+            .scroll((scroll_u16, 0))
             .block(block),
         area,
     );
