@@ -100,25 +100,32 @@ pub fn validate_local_path(path: &Path) -> Result<PathBuf, SecurityError> {
     }
 
     let mut normal_segments: Vec<String> = Vec::new();
+    for seg in raw.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if seg == ".." {
+            return Err(SecurityError::UnsafeLocalPath {
+                path: raw.into_owned(),
+                reason: "parent directory traversal ('..') is forbidden".to_owned(),
+            });
+        }
+        let lower = seg.to_ascii_lowercase();
+        if SENSITIVE_PATH_SEGMENTS.iter().any(|bad| lower == *bad) || lower.starts_with(".env.") {
+            return Err(SecurityError::UnsafeLocalPath {
+                path: raw.into_owned(),
+                reason: format!("sensitive path segment '{lower}' is forbidden"),
+            });
+        }
+        let is_drive_prefix = lower.len() == 2 && lower.ends_with(':');
+        if !is_drive_prefix && lower != "." {
+            normal_segments.push(lower);
+        }
+    }
+
     for comp in path.components() {
-        match comp {
-            Component::ParentDir => {
-                return Err(SecurityError::UnsafeLocalPath {
-                    path: raw.into_owned(),
-                    reason: "parent directory traversal ('..') is forbidden".to_owned(),
-                });
-            }
-            Component::Normal(seg) => {
-                let s = seg.to_string_lossy().to_ascii_lowercase();
-                if SENSITIVE_PATH_SEGMENTS.iter().any(|bad| s == *bad) || s.starts_with(".env.") {
-                    return Err(SecurityError::UnsafeLocalPath {
-                        path: raw.into_owned(),
-                        reason: format!("sensitive path segment '{s}' is forbidden"),
-                    });
-                }
-                normal_segments.push(s);
-            }
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        if matches!(comp, Component::ParentDir) {
+            return Err(SecurityError::UnsafeLocalPath {
+                path: raw.into_owned(),
+                reason: "parent directory traversal ('..') is forbidden".to_owned(),
+            });
         }
     }
 
@@ -388,6 +395,7 @@ mod tests {
     fn local_path_rejects_traversal_and_sensitive_locations() {
         assert!(validate_local_path(Path::new("./scripts/train.py")).is_ok());
         assert!(validate_local_path(Path::new("../secrets.txt")).is_err());
+        assert!(validate_local_path(Path::new(r"..\secret.txt")).is_err());
         assert!(validate_local_path(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
         assert!(validate_local_path(Path::new("/home/user/.ssh/id_ed25519")).is_err());
         assert!(validate_local_path(Path::new("/etc/passwd")).is_err());

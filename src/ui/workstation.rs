@@ -61,9 +61,9 @@ fn render_gpu_picker(frame: &mut Frame, area: Rect, state: &AppState, accent: Co
         .collect();
 
     let title = if state.high_mem {
-        "[F1] Workstation GPU [high-mem: ON]"
+        "[F1] GPU [high-mem: ON]"
     } else {
-        "[F1] Workstation GPU [high-mem: OFF]"
+        "[F1] GPU [high-mem: OFF]"
     };
     let block = Block::default()
         .title(title)

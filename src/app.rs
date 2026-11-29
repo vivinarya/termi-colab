@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use crate::assistant::guardrails::{ApprovalGate, ProposedExternalAction, TurnBudget};
 use crate::assistant::{AgentWorkspaceManifest, discover_agent_workspaces};
@@ -251,6 +251,9 @@ impl AppState {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Vec<AppCommand> {
+        if key.kind != KeyEventKind::Press {
+            return Vec::new();
+        }
         self.watchdog.record_activity(now);
         if self.input_mode != InputMode::Normal {
             return self.handle_input_key(key);
@@ -781,5 +784,18 @@ mod tests {
             state.push_log(&format!("entry {i}"));
         }
         assert!(state.logs.len() <= 500);
+    }
+
+    #[test]
+    fn key_release_events_do_not_double_step_selection() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        let initial = state.selected_gpu_idx;
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key(KeyCode::Down)
+        };
+        state.handle_key(release, now);
+        assert_eq!(state.selected_gpu_idx, initial);
     }
 }
