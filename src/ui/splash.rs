@@ -2,15 +2,12 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::app::AppState;
-use crate::ui::{
-    APRICOT_MID, BORDER_MUTED, GOLD_LOW, MINT_OK, PEACH_TOP, ROSE_ACCENT, SHADOW_SLATE, TEXT_MUTED,
-    TEXT_PRIMARY,
-};
+use crate::ui::{APRICOT_MID, GOLD_LOW, PEACH_TOP, SHADOW_SLATE, Theme};
 
 const BANNER_LINES: [&str; 6] = [
     "████████╗███████╗██████╗ ███╗   ███╗██╗      ██████╗ ██████╗ ██╗      █████╗ ██████╗ ",
@@ -21,12 +18,17 @@ const BANNER_LINES: [&str; 6] = [
     "   ╚═╝   ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝      ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝╚═════╝ ",
 ];
 
-pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
+pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let outer = Block::default()
-        .title(" termi-colab ")
+        .title(Line::styled(
+            " termi-colab ",
+            Style::default()
+                .fg(theme.accent_soft)
+                .add_modifier(Modifier::BOLD),
+        ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER_MUTED));
+        .border_style(Style::default().fg(theme.border));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
@@ -66,46 +68,37 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     let boot_lines = vec![
         Line::from(""),
         Line::from(vec![
-            Span::styled("$ ", Style::default().fg(accent)),
-            Span::styled(
-                "launch termi-colab --arch-sleek",
-                Style::default().fg(TEXT_PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("✓ ", Style::default().fg(MINT_OK)),
+            Span::styled("✓ ", Style::default().fg(theme.ok)),
             Span::styled(
                 format!(
-                    "Config loaded (theme: {}, GPU: {:?})",
-                    state.config.theme_accent, state.config.default_gpu
+                    "Profile '{}' loaded (theme: {}, GPU: {:?})",
+                    state.config.profile_name, state.config.theme_accent, state.config.default_gpu
                 ),
-                Style::default().fg(TEXT_MUTED),
+                Style::default().fg(theme.muted),
             ),
         ]),
         Line::from(vec![
-            Span::styled("✓ ", Style::default().fg(MINT_OK)),
+            Span::styled("✓ ", Style::default().fg(theme.ok)),
             Span::styled(
                 format!("Colab CLI: {}", state.colab_cli_display),
-                Style::default().fg(TEXT_MUTED),
+                Style::default().fg(theme.muted),
             ),
         ]),
         Line::from(vec![
-            Span::styled("✓ ", Style::default().fg(MINT_OK)),
+            Span::styled("✓ ", Style::default().fg(theme.ok)),
             Span::styled(
                 format!(
                     "Idle watchdog armed ({} min)",
                     state.config.idle_timeout_mins
                 ),
-                Style::default().fg(TEXT_MUTED),
+                Style::default().fg(theme.muted),
             ),
         ]),
         Line::from(vec![
-            Span::styled("→ ", Style::default().fg(ROSE_ACCENT)),
+            Span::styled("→ ", Style::default().fg(theme.accent)),
             Span::styled(
                 "Press any key to continue (or F1–F5 to jump directly)",
-                Style::default()
-                    .fg(TEXT_PRIMARY)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             ),
         ]),
     ];
@@ -115,22 +108,25 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
     );
 
     let pills = Line::from(vec![
-        pill(" F1 Workstation ", accent),
+        pill(" F1 ", "Workstation ", theme),
         Span::raw("  "),
-        pill(" F2 Workflows ", PEACH_TOP),
+        pill(" F2 ", "Workflows ", theme),
         Span::raw("  "),
-        pill(" F3 Agents ", MINT_OK),
+        pill(" F3 ", "Agents ", theme),
         Span::raw("  "),
-        pill(" F4 Metrics ", GOLD_LOW),
+        pill(" F4 ", "Metrics ", theme),
         Span::raw("  "),
-        pill(" F5 Settings ", ROSE_ACCENT),
+        pill(" F5 ", "Settings ", theme),
     ]);
     frame.render_widget(Paragraph::new(pills).alignment(Alignment::Center), rows[3]);
 }
 
-fn pill(label: &'static str, color: Color) -> Span<'static> {
+fn pill<'a>(key: &'static str, label: &'static str, theme: &Theme) -> Span<'a> {
     Span::styled(
-        label,
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
+        format!("{key}{label}"),
+        Style::default()
+            .bg(theme.surface)
+            .fg(theme.text)
+            .add_modifier(Modifier::BOLD),
     )
 }

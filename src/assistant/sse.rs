@@ -87,6 +87,7 @@ impl SseBuffer {
 pub async fn stream_chat_completion(
     endpoint_url: &str,
     allowed_https_hosts: &[String],
+    api_key: Option<&str>,
     model: &str,
     messages: &[ChatMessage],
     token_tx: mpsc::UnboundedSender<SseEvent>,
@@ -99,12 +100,11 @@ pub async fn stream_chat_completion(
         "stream": true,
     });
 
-    let resp = client
-        .post(url)
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?;
+    let mut req = client.post(url).json(&body);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await?.error_for_status()?;
     let mut stream = resp.bytes_stream();
     let mut sse_buf = SseBuffer::default();
 

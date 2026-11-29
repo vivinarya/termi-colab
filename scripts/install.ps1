@@ -59,7 +59,55 @@ if ($Segments -notcontains $InstallDir) {
     Write-Host "[colab-tui] Added $InstallDir to User PATH."
 }
 
-# Create Start Menu and Desktop shortcuts (prefer Windows Terminal for 24-bit Arch color)
+# Install Windows Terminal JSON fragment for frosted-glass Acrylic transparency
+$WtFragmentDir = Join-Path $env:LOCALAPPDATA "Microsoft\Windows Terminal\Fragments\colab-tui"
+$WtFragmentPath = Join-Path $WtFragmentDir "termi-colab.json"
+New-Item -ItemType Directory -Force -Path $WtFragmentDir | Out-Null
+$WtFragment = @{
+    '$schema' = "https://aka.ms/terminal-profiles-schema"
+    profiles  = @(
+        @{
+            name              = "termi-colab"
+            commandline       = "`"$TargetExe`" --in-place"
+            startingDirectory = $env:USERPROFILE
+            colorScheme       = "termi-colab Dusk"
+            useAcrylic        = $true
+            opacity           = 55
+            padding           = "6"
+            scrollbarState    = "hidden"
+            tabTitle          = "termi-colab"
+        }
+    )
+    schemes   = @(
+        @{
+            name                = "termi-colab Dusk"
+            background          = "#0E101A"
+            foreground          = "#C0CAF5"
+            cursorColor         = "#F4978E"
+            selectionBackground = "#2E3554"
+            black               = "#15161E"
+            red                 = "#F7768E"
+            green               = "#73DACA"
+            yellow              = "#F2C57C"
+            blue                = "#1793D1"
+            purple              = "#BB9AF7"
+            cyan                = "#7DCFFF"
+            white               = "#C0CAF5"
+            brightBlack         = "#414868"
+            brightRed           = "#F4978E"
+            brightGreen         = "#9ECE6A"
+            brightYellow        = "#F8AD9D"
+            brightBlue          = "#7AA2F7"
+            brightPurple        = "#C099FF"
+            brightCyan          = "#B4F9F8"
+            brightWhite         = "#E0E6FF"
+        }
+    )
+} | ConvertTo-Json -Depth 5
+[System.IO.File]::WriteAllText($WtFragmentPath, $WtFragment, [System.Text.UTF8Encoding]::new($false))
+Write-Host "[colab-tui] Installed Windows Terminal Acrylic profile at $WtFragmentPath"
+
+# Create Start Menu and Desktop shortcuts (prefer Windows Terminal for 24-bit Arch color + Acrylic)
 $WtCmd = Get-Command wt.exe -ErrorAction SilentlyContinue
 $WshShell = New-Object -ComObject WScript.Shell
 $StartMenuShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\colab-tui.lnk"
@@ -69,7 +117,7 @@ foreach ($ShortcutPath in @($StartMenuShortcut, $DesktopShortcut)) {
     $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
     if ($WtCmd) {
         $Shortcut.TargetPath = $WtCmd.Source
-        $Shortcut.Arguments = "-w new --title colab-tui `"$TargetExe`""
+        $Shortcut.Arguments = '-w new -p "termi-colab" --title "termi-colab"'
     } else {
         $Shortcut.TargetPath = $TargetExe
         $Shortcut.Arguments = ""

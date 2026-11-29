@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod assistant;
+pub mod help;
 pub mod metrics;
 pub mod settings;
 pub mod splash;
@@ -21,15 +22,43 @@ pub const PEACH_TOP: Color = Color::Rgb(0xF4, 0x97, 0x8E);
 pub const APRICOT_MID: Color = Color::Rgb(0xF8, 0xAD, 0x9D);
 pub const GOLD_LOW: Color = Color::Rgb(0xF2, 0xC5, 0x7C);
 pub const SHADOW_SLATE: Color = Color::Rgb(0x4A, 0x58, 0x70);
-pub const BORDER_MUTED: Color = Color::Rgb(0x41, 0x48, 0x68);
-pub const MINT_OK: Color = Color::Rgb(0x73, 0xDA, 0xCA);
-pub const ROSE_ACCENT: Color = Color::Rgb(0xF7, 0x76, 0x8E);
-pub const CYAN_ACCENT: Color = Color::Rgb(0x7D, 0xCF, 0xFF);
-pub const TEXT_PRIMARY: Color = Color::Rgb(0xC0, 0xCA, 0xF5);
-pub const TEXT_MUTED: Color = Color::Rgb(0x78, 0x7C, 0x99);
 
-/// Parses `#RRGGBB` hex color strings, falling back to Arch Linux cyan (`#1793D1`).
-pub fn parse_hex_color(hex: &str) -> Color {
+#[derive(Debug, Clone, Copy)]
+pub struct Theme {
+    pub accent: Color,
+    pub accent_soft: Color,
+    pub border: Color,
+    pub surface: Color,
+    pub ink: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub ok: Color,
+    pub warn: Color,
+    pub danger: Color,
+}
+
+impl Theme {
+    pub fn from_hex(hex: &str) -> Self {
+        let (r, g, b) = parse_rgb(hex).unwrap_or((0x17, 0x93, 0xD1));
+        let blend = |c: u8, target: u8| -> u8 {
+            ((u16::from(c) * 65 + u16::from(target) * 35) / 100) as u8
+        };
+        Self {
+            accent: Color::Rgb(r, g, b),
+            accent_soft: Color::Rgb(blend(r, 0x73), blend(g, 0x7B), blend(b, 0x96)),
+            border: Color::Rgb(0x3B, 0x40, 0x58),
+            surface: Color::Rgb(0x1B, 0x1F, 0x30),
+            ink: Color::Rgb(0x0E, 0x10, 0x1A),
+            text: Color::Rgb(0xCD, 0xD6, 0xF4),
+            muted: Color::Rgb(0x73, 0x7B, 0x96),
+            ok: Color::Rgb(0x73, 0xDA, 0xCA),
+            warn: Color::Rgb(0xE5, 0xC0, 0x7B),
+            danger: Color::Rgb(0xE0, 0x6C, 0x75),
+        }
+    }
+}
+
+fn parse_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let trimmed = hex.trim();
     if trimmed.len() == 7
         && trimmed.starts_with('#')
@@ -39,17 +68,25 @@ pub fn parse_hex_color(hex: &str) -> Color {
             u8::from_str_radix(&trimmed[5..7], 16),
         )
     {
-        return Color::Rgb(r, g, b);
+        return Some((r, g, b));
     }
-    ARCH_CYAN
+    None
+}
+
+/// Parses `#RRGGBB` hex color strings, falling back to Arch Linux cyan (`#1793D1`).
+pub fn parse_hex_color(hex: &str) -> Color {
+    match parse_rgb(hex) {
+        Some((r, g, b)) => Color::Rgb(r, g, b),
+        None => ARCH_CYAN,
+    }
 }
 
 pub fn render(frame: &mut Frame, state: &AppState) {
-    let accent = parse_hex_color(&state.config.theme_accent);
+    let theme = Theme::from_hex(&state.config.theme_accent);
     let area = frame.area();
 
     if state.show_splash {
-        splash::render(frame, area, state, accent);
+        splash::render(frame, area, state, &theme);
         return;
     }
 
@@ -62,42 +99,65 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         ])
         .split(area);
 
-    topbar::render(frame, chunks[0], state, accent);
+    topbar::render(frame, chunks[0], state, &theme);
 
     match state.active_view {
-        ActiveView::Workstation => workstation::render(frame, chunks[1], state, accent),
-        ActiveView::Workflows => workflows::render(frame, chunks[1], state, accent),
-        ActiveView::Assistant => assistant::render(frame, chunks[1], state, accent),
-        ActiveView::Metrics => metrics::render(frame, chunks[1], state, accent),
-        ActiveView::Settings => settings::render(frame, chunks[1], state, accent),
+        ActiveView::Workstation => workstation::render(frame, chunks[1], state, &theme),
+        ActiveView::Workflows => workflows::render(frame, chunks[1], state, &theme),
+        ActiveView::Assistant => assistant::render(frame, chunks[1], state, &theme),
+        ActiveView::Metrics => metrics::render(frame, chunks[1], state, &theme),
+        ActiveView::Settings => settings::render(frame, chunks[1], state, &theme),
     }
 
-    render_footer(frame, chunks[2], state, accent);
+    render_footer(frame, chunks[2], state, &theme);
+
+    if state.show_help {
+        help::render(frame, area, &theme);
+    }
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
+fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let line = match &state.input_mode {
         InputMode::Normal => {
-            let sess = state.active_session_name().unwrap_or("offline");
+            let session_span = match state.active_session_name() {
+                Some(sess) => Span::styled(
+                    format!(" ● {sess} "),
+                    Style::default()
+                        .bg(theme.surface)
+                        .fg(theme.ok)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                None => Span::styled(
+                    " ○ offline ",
+                    Style::default().bg(theme.surface).fg(theme.muted),
+                ),
+            };
             Line::from(vec![
                 Span::styled(
                     " NORMAL ",
                     Style::default()
-                        .bg(accent)
-                        .fg(Color::Black)
+                        .bg(theme.accent)
+                        .fg(theme.ink)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!(" {sess} "),
-                    Style::default().fg(MINT_OK).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    " [F1-F5] Views  [j/k] Nav  [/] Filter  [r] Refresh  [q] Stop+Quit  ",
-                    Style::default().fg(TEXT_MUTED),
-                ),
+                session_span,
+                Span::styled(" [F1-F5]", Style::default().fg(theme.accent_soft)),
+                Span::styled(" Views ", Style::default().fg(theme.muted)),
+                Span::styled("[j/k]", Style::default().fg(theme.accent_soft)),
+                Span::styled(" Nav ", Style::default().fg(theme.muted)),
+                Span::styled("[/]", Style::default().fg(theme.accent_soft)),
+                Span::styled(" Filter ", Style::default().fg(theme.muted)),
+                Span::styled("[r]", Style::default().fg(theme.accent_soft)),
+                Span::styled(" Refresh ", Style::default().fg(theme.muted)),
+                Span::styled("[0]", Style::default().fg(theme.accent_soft)),
+                Span::styled(" Splash ", Style::default().fg(theme.muted)),
+                Span::styled("[?]", Style::default().fg(theme.accent_soft)),
+                Span::styled(" Guide ", Style::default().fg(theme.muted)),
+                Span::styled("[q]", Style::default().fg(theme.accent_soft)),
+                Span::styled(" Quit ", Style::default().fg(theme.muted)),
                 Span::styled(
                     format!(" {} ", state.status_banner),
-                    Style::default().fg(TEXT_PRIMARY),
+                    Style::default().bg(theme.surface).fg(theme.text),
                 ),
             ])
         }
@@ -112,25 +172,39 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, accent: Color)
                 InputMode::AgentPrompt => "Agent prompt:",
                 InputMode::CreateWorkflow => "New workflow (id|gpu|script|auto_stop y/n):",
                 InputMode::CreateAgent => "New agent (id|doc_or_prompt|approval y/n):",
+                InputMode::EditProfileName => "User profile name:",
+            };
+            let hint = if state.input_buffer.is_empty() {
+                match mode {
+                    InputMode::UploadLocalPath => " (paste local path & Enter)",
+                    InputMode::DownloadRemotePath => " (e.g. out.csv or /content/out.csv)",
+                    InputMode::RunScriptPath => " (local .py or /content/*.sh)",
+                    InputMode::CustomTunnelPort => " (e.g. 8080)",
+                    _ => "",
+                }
+            } else {
+                ""
             };
             Line::from(vec![
                 Span::styled(
                     " INPUT ",
                     Style::default()
-                        .bg(ROSE_ACCENT)
-                        .fg(Color::Black)
+                        .bg(theme.warn)
+                        .fg(theme.ink)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!(" {label} {}_ ", state.input_buffer),
                     Style::default()
-                        .fg(TEXT_PRIMARY)
+                        .bg(theme.surface)
+                        .fg(theme.text)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    " [Enter] Confirm  [Esc] Cancel",
-                    Style::default().fg(TEXT_MUTED),
-                ),
+                Span::styled(hint, Style::default().fg(theme.muted)),
+                Span::styled(" [Enter]", Style::default().fg(theme.accent_soft)),
+                Span::styled(" Confirm  ", Style::default().fg(theme.muted)),
+                Span::styled("[Esc]", Style::default().fg(theme.accent_soft)),
+                Span::styled(" Cancel", Style::default().fg(theme.muted)),
             ])
         }
     };
@@ -173,8 +247,9 @@ mod tests {
         terminal.draw(|f| render(f, &state)).expect("draw");
         let text = buffer_text(&terminal);
         assert!(text.contains("termi-colab"));
-        assert!(text.contains("launch termi-colab"));
+        assert!(text.contains("Profile"));
         assert!(text.contains("F1 Workstation"));
+        assert!(!text.contains("--arch-sleek"));
     }
 
     #[test]
@@ -297,5 +372,19 @@ mod tests {
         assert!(text.contains("Google OAuth Login"));
         assert!(text.contains("Theme Accent"));
         assert!(text.contains("#1793D1"));
+    }
+
+    #[test]
+    fn help_modal_renders_quickstart_guide() {
+        let mut state = AppState::new(AppConfig::default());
+        state.show_help = true;
+        let backend = TestBackend::new(120, 35);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| render(f, &state)).expect("draw");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Quick-Start Guide"));
+        assert!(text.contains("Train ML Models"));
+        assert!(text.contains("LLM Agents"));
+        assert!(!text.contains("typing lag"));
     }
 }

@@ -74,7 +74,7 @@ pub fn build_new_args(
         args.push("--gpu".to_owned());
         args.push(flag.to_owned());
     }
-    if high_mem {
+    if high_mem && !matches!(gpu, GpuTier::L4 | GpuTier::G4) {
         args.push("--high-mem".to_owned());
     }
     Ok(args)
@@ -124,7 +124,7 @@ pub fn build_run_script_args(
         args.push("--gpu".to_owned());
         args.push(flag.to_owned());
     }
-    if high_mem {
+    if high_mem && !matches!(gpu, GpuTier::L4 | GpuTier::G4) {
         args.push("--high-mem".to_owned());
     }
     if keep {
@@ -208,9 +208,14 @@ impl RealColabRunner {
         let stderr = redact_secrets(&String::from_utf8_lossy(&output.stderr));
 
         if !output.status.success() {
+            let err_msg = if stderr.trim().is_empty() {
+                redact_secrets(&stdout)
+            } else {
+                stderr
+            };
             return Err(ColabError::CommandFailed {
                 code: output.status.code(),
-                stderr,
+                stderr: err_msg,
             });
         }
 
@@ -312,11 +317,14 @@ mod tests {
 
     #[test]
     fn build_new_args_validates_session_and_includes_gpu_flags() {
-        let args = build_new_args("work-1", GpuTier::G4, true).expect("valid args");
+        let args = build_new_args("work-1", GpuTier::A100, true).expect("valid args");
         assert_eq!(
             args,
-            vec!["new", "-s", "work-1", "--gpu", "G4", "--high-mem"]
+            vec!["new", "-s", "work-1", "--gpu", "A100", "--high-mem"]
         );
+
+        let g4_args = build_new_args("work-g4", GpuTier::G4, true).expect("valid g4 args");
+        assert_eq!(g4_args, vec!["new", "-s", "work-g4", "--gpu", "G4"]);
 
         let cpu_args = build_new_args("cpu-1", GpuTier::Cpu, false).expect("valid cpu args");
         assert_eq!(cpu_args, vec!["new", "-s", "cpu-1"]);

@@ -16,14 +16,17 @@ use tokio::sync::{Mutex, mpsc};
 use colab_tui::app::{AppCommand, AppEvent, AppState};
 use colab_tui::colab::files::{
     build_download_args, build_drivemount_args, build_interactive_ssh_args, build_remote_bash_args,
-    build_upload_args, run_colab_command,
+    build_upload_args, run_colab_command, run_colab_command_streaming,
+    run_colab_command_streaming_with_env,
 };
 use colab_tui::colab::tunnel::{TunnelManager, TunnelSpec};
-use colab_tui::colab::{ColabRunner, RealColabRunner, build_exec_file_args};
+use colab_tui::colab::{ColabRunner, RealColabRunner, build_exec_file_args, build_new_args};
 use colab_tui::config::{AppConfig, resolve_colab_binary};
 use colab_tui::security::init_redacting_tracing;
 use colab_tui::ui;
 use colab_tui::watchdog::{ActiveSessionTracker, install_panic_stop_hook};
+
+type DriveMountReq = (String, tokio::sync::oneshot::Sender<bool>);
 
 #[derive(Clone)]
 struct WorkerCtx {
@@ -33,6 +36,7 @@ struct WorkerCtx {
     tracker: ActiveSessionTracker,
     allowed_https_hosts: Vec<String>,
     tx: mpsc::UnboundedSender<AppEvent>,
+    drive_mount_tx: mpsc::UnboundedSender<DriveMountReq>,
 }
 
 fn main() -> Result<()> {
@@ -46,7 +50,7 @@ fn main() -> Result<()> {
                 println!(
                     "colab-tui {} — Arch-style Google Colab GPU TUI\n\n\
                      USAGE:\n  colab-tui [OPTIONS]\n\n\
-                     OPTIONS:\n  -h, --help       Print help information\n  -V, --version    Print version\n\n\
+                     OPTIONS:\n  -h, --help       Print help information\n  -V, --version    Print version\n  --in-place       Run in the current terminal without launching Windows Terminal Acrylic\n\n\
                      CONFIG SEARCH ORDER:\n  1. ./colab-tui.toml\n  2. ~/.config/colab-tui/config.toml\n  3. %APPDATA%\\colab-tui\\config.toml (Windows)",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -54,6 +58,10 @@ fn main() -> Result<()> {
             }
             _ => {}
         }
+    }
+
+    if maybe_relaunch_in_acrylic_wt() {
+        return Ok(());
     }
 
     init_redacting_tracing();
@@ -64,6 +72,7 @@ fn main() -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let (drive_mount_tx, mut drive_mount_rx) = mpsc::unbounded_channel::<DriveMountReq>();
     let runner = Arc::new(RealColabRunner::new(colab_bin.clone()));
     let tunnels = Arc::new(Mutex::new(TunnelManager::new()));
     let ctx = WorkerCtx {
@@ -73,63 +82,109 @@ fn main() -> Result<()> {
         tracker: tracker.clone(),
         allowed_https_hosts: cfg.allowed_https_hosts.clone(),
         tx,
+        drive_mount_tx,
     };
 
     let mut state = AppState::with_splash(cfg);
-    let splash_started = Instant::now();
-    spawn_command(rt.handle(), AppCommand::RefreshTelemetry, &ctx);
+    spawn_command(
+        rt.handle(),
+        AppCommand::RefreshTelemetry { silent: true },
+        &ctx,
+    );
 
     let res: std::io::Result<()> = ratatui::run(|terminal| {
         let mut last_poll = Instant::now();
+        let mut last_tick = Instant::now();
+        let mut dirty = true;
         loop {
             while let Ok(ev) = rx.try_recv() {
                 state.apply_event(ev, Instant::now());
+                dirty = true;
             }
-
-            if state.show_splash && splash_started.elapsed() >= Duration::from_millis(2500) {
-                state.show_splash = false;
+            while let Ok((session, reply_tx)) = drive_mount_rx.try_recv() {
+                let ok = run_interactive_drivemount(terminal, &colab_bin, &session, &mut state);
+                let _ = reply_tx.send(ok);
+                dirty = true;
             }
 
             let now = Instant::now();
+            if state.active_session.is_some() && last_tick.elapsed() >= Duration::from_secs(1) {
+                last_tick = now;
+                dirty = true;
+            }
+
             if let Some(session) = state.watchdog.should_shutdown(now).map(str::to_owned) {
                 state.push_log(&format!("Idle watchdog expired; stopping '{session}'..."));
                 state.should_quit = true;
+                dirty = true;
                 spawn_command(rt.handle(), AppCommand::CloseAllTunnels, &ctx);
                 spawn_command(rt.handle(), AppCommand::StopSession { session }, &ctx);
             }
 
             if last_poll.elapsed() >= Duration::from_secs(15) {
                 last_poll = Instant::now();
-                spawn_command(rt.handle(), AppCommand::RefreshTelemetry, &ctx);
+                spawn_command(
+                    rt.handle(),
+                    AppCommand::RefreshTelemetry { silent: true },
+                    &ctx,
+                );
             }
 
-            terminal.draw(|frame| ui::render(frame, &state))?;
+            if dirty {
+                terminal.draw(|frame| ui::render(frame, &state))?;
+                dirty = false;
+            }
             if state.should_quit {
                 break Ok(());
             }
 
-            if event::poll(Duration::from_millis(100))?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                let cmds = if key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL)
-                {
-                    state.trigger_quit()
-                } else {
-                    state.handle_key(key, Instant::now())
-                };
+            if event::poll(Duration::from_millis(16))? {
+                loop {
+                    match event::read()? {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            let cmds = if key.code == KeyCode::Char('c')
+                                && key.modifiers.contains(KeyModifiers::CONTROL)
+                            {
+                                state.trigger_quit()
+                            } else {
+                                state.handle_key(key, Instant::now())
+                            };
+                            dirty = true;
 
-                for cmd in cmds {
-                    match cmd {
-                        AppCommand::OpenInteractiveSsh { session } => {
-                            run_interactive_ssh(terminal, &colab_bin, &session, &mut state);
+                            for cmd in cmds {
+                                match cmd {
+                                    AppCommand::OpenInteractiveSsh { session } => {
+                                        run_interactive_ssh(
+                                            terminal, &colab_bin, &session, &mut state,
+                                        );
+                                        dirty = true;
+                                    }
+                                    AppCommand::GoogleAuthLogin => {
+                                        run_interactive_oauth(terminal, &colab_bin, &mut state);
+                                        spawn_command(
+                                            rt.handle(),
+                                            AppCommand::RefreshTelemetry { silent: false },
+                                            &ctx,
+                                        );
+                                        dirty = true;
+                                    }
+                                    AppCommand::MountDrive { session } => {
+                                        let _ = run_interactive_drivemount(
+                                            terminal, &colab_bin, &session, &mut state,
+                                        );
+                                        dirty = true;
+                                    }
+                                    other => spawn_command(rt.handle(), other, &ctx),
+                                }
+                            }
                         }
-                        AppCommand::GoogleAuthLogin => {
-                            run_interactive_oauth(terminal, &colab_bin, &mut state);
-                            spawn_command(rt.handle(), AppCommand::RefreshTelemetry, &ctx);
+                        Event::Resize(_, _) => {
+                            dirty = true;
                         }
-                        other => spawn_command(rt.handle(), other, &ctx),
+                        _ => {}
+                    }
+                    if !event::poll(Duration::ZERO)? {
+                        break;
                     }
                 }
             }
@@ -203,6 +258,57 @@ fn run_interactive_oauth(
     }
 }
 
+fn run_interactive_drivemount(
+    terminal: &mut ratatui::DefaultTerminal,
+    colab_bin: &Path,
+    session: &str,
+    state: &mut AppState,
+) -> bool {
+    let Ok(args) = build_drivemount_args(session, None) else {
+        state.push_log("Invalid session name for Google Drive mount.");
+        state.status_banner = "Invalid session name for Drive mount".to_owned();
+        return false;
+    };
+
+    let _ = disable_raw_mode();
+    let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+    println!(
+        "\n[termi-colab] Mounting Google Drive for '{session}'...\n\
+         If a browser window opens, grant Drive access and then press Enter here to return.\n"
+    );
+
+    let status = std::process::Command::new(colab_bin)
+        .args(&args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+
+    let _ = execute!(std::io::stdout(), EnterAlternateScreen);
+    let _ = enable_raw_mode();
+    let _ = terminal.clear();
+
+    match status {
+        Ok(s) if s.success() => {
+            state.push_log(&format!(
+                "Google Drive mounted at /content/drive for '{session}'."
+            ));
+            state.status_banner = format!("Drive mounted ({session})");
+            true
+        }
+        Ok(s) => {
+            state.push_log(&format!("[ERROR] Google Drive mount exited with {s}"));
+            state.status_banner = format!("Drive mount failed ({s})");
+            false
+        }
+        Err(e) => {
+            state.push_log(&format!("[ERROR] Failed to launch colab drivemount: {e}"));
+            state.status_banner = format!("Drive mount failed: {e}");
+            false
+        }
+    }
+}
+
 fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerCtx) {
     let WorkerCtx {
         runner,
@@ -211,15 +317,37 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
         tracker,
         allowed_https_hosts,
         tx,
+        drive_mount_tx,
     } = ctx.clone();
     handle.spawn(async move {
         match cmd {
-            AppCommand::RefreshTelemetry => {
-                if let Ok(u) = runner.usage().await {
-                    let _ = tx.send(AppEvent::UsageUpdated(u));
+            AppCommand::RefreshTelemetry { silent } => {
+                let mut cu_summary = None;
+                match runner.usage().await {
+                    Ok(u) => {
+                        cu_summary = Some((u.balance_cu, u.usage_rate_per_hr));
+                        let _ = tx.send(AppEvent::UsageUpdated(u));
+                    }
+                    Err(e) if !silent => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                    Err(_) => {}
                 }
-                if let Ok(s) = runner.sessions().await {
-                    let _ = tx.send(AppEvent::SessionsUpdated(s));
+                let mut sess_count = 0usize;
+                match runner.sessions().await {
+                    Ok(s) => {
+                        sess_count = s.len();
+                        let _ = tx.send(AppEvent::SessionsUpdated(s));
+                    }
+                    Err(e) if !silent => {
+                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                    }
+                    Err(_) => {}
+                }
+                if !silent && let Some((bal, rate)) = cu_summary {
+                    let _ = tx.send(AppEvent::LogLine(format!(
+                        "Telemetry refreshed: {bal:.2} CU ({rate:.2}/hr), {sess_count} active session(s)."
+                    )));
                 }
                 if let Some(session) = tracker.get() {
                     if let Ok(g) = runner.gpu_metrics(&session).await {
@@ -235,10 +363,82 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                     "colab-{}",
                     gpu.as_colab_flag().unwrap_or("cpu").to_lowercase()
                 );
-                match runner.new_session(&name, gpu, high_mem).await {
-                    Ok(_) => {
-                        tracker.set(Some(name.clone()));
-                        let _ = tx.send(AppEvent::SessionProvisioned(name));
+                match build_new_args(&name, gpu, high_mem) {
+                    Ok(args) => {
+                        let tx_line = tx.clone();
+                        let tx_hb = tx.clone();
+                        let hb = tokio::spawn(async move {
+                            for secs in [10u64, 20, 30, 40, 50] {
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                let _ = tx_hb.send(AppEvent::LogLine(format!(
+                                    "Waiting on Google Colab for {gpu:?} ({secs}s)..."
+                                )));
+                            }
+                        });
+                        let fast_env = [
+                            ("COLAB_CLI_REQUEST_TIMEOUT", "30"),
+                            ("COLAB_CLI_ASSIGN_RETRIES", "1"),
+                            ("COLAB_CLI_RETRY_BACKOFF", "5"),
+                        ];
+                        let prov_res = tokio::time::timeout(
+                            Duration::from_secs(60),
+                            run_colab_command_streaming_with_env(
+                                &colab_bin,
+                                args,
+                                &fast_env,
+                                move |line| {
+                                    if !line.trim().is_empty() {
+                                        let _ = tx_line.send(AppEvent::LogLine(line));
+                                    }
+                                },
+                            ),
+                        )
+                        .await;
+                        hb.abort();
+
+                        match prov_res {
+                            Ok(Ok(())) => {
+                                tracker.set(Some(name.clone()));
+                                let _ = tx.send(AppEvent::SessionProvisioned(name.clone()));
+                                if let Ok(u) = runner.usage().await {
+                                    let _ = tx.send(AppEvent::UsageUpdated(u));
+                                }
+                                if let Ok(s) = runner.sessions().await {
+                                    let _ = tx.send(AppEvent::SessionsUpdated(s));
+                                }
+                                if let Ok(g) = runner.gpu_metrics(&name).await {
+                                    let _ = tx.send(AppEvent::GpuMetricsUpdated(g));
+                                }
+                                if let Ok(vm) = runner.vm_stats(&name).await {
+                                    let _ = tx.send(AppEvent::VmStatsUpdated(vm));
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                let msg = e.to_string();
+                                let lower = msg.to_ascii_lowercase();
+                                let _ = tx.send(AppEvent::ErrorMessage(msg));
+                                if matches!(gpu, colab_tui::config::GpuTier::G4)
+                                    && (lower.contains("allocation refused")
+                                        || lower.contains("precondition"))
+                                {
+                                    let _ = tx.send(AppEvent::LogLine(
+                                        "Tip: Stop any other active browser/TUI GPU session first (check [F4] Metrics for [ORPHAN] GPUs) or retry G4 if regional capacity is full.".to_owned(),
+                                    ));
+                                } else if matches!(gpu, colab_tui::config::GpuTier::A100) {
+                                    let _ = tx.send(AppEvent::LogLine(
+                                        "Tip: A100 40GB/80GB can time out or refuse when regional Colab capacity is full; try L4 (22.5 GB) or retry off-peak.".to_owned(),
+                                    ));
+                                }
+                            }
+                            Err(_) => {
+                                let _ = tx.send(AppEvent::ErrorMessage(format!(
+                                    "{gpu:?} unavailable (timed out after 60s) — Google Colab currently has no free {gpu:?} capacity in your region."
+                                )));
+                                let _ = tx.send(AppEvent::LogLine(
+                                    "Tip: Try L4 (22.5 GB) or T4 (15 GB) now, or retry A100/G4 during off-peak hours.".to_owned(),
+                                ));
+                            }
+                        }
                     }
                     Err(e) => {
                         let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
@@ -252,6 +452,12 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                             tracker.set(None);
                         }
                         let _ = tx.send(AppEvent::SessionStopped(session));
+                        if let Ok(u) = runner.usage().await {
+                            let _ = tx.send(AppEvent::UsageUpdated(u));
+                        }
+                        if let Ok(s) = runner.sessions().await {
+                            let _ = tx.send(AppEvent::SessionsUpdated(s));
+                        }
                     }
                     Err(e) => {
                         let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
@@ -275,7 +481,11 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                 };
                 match res {
                     Ok(()) => {
+                        let status = if mgr.is_open(port) { "OPEN" } else { "closed" };
                         let _ = tx.send(AppEvent::TunnelsUpdated(mgr.active_ports()));
+                        let _ = tx.send(AppEvent::LogLine(format!(
+                            "SSH tunnel 127.0.0.1:{port} -> VM:{port} is now {status}."
+                        )));
                     }
                     Err(e) => {
                         let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
@@ -287,19 +497,7 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                 mgr.close_all().await;
                 let _ = tx.send(AppEvent::TunnelsUpdated(mgr.active_ports()));
             }
-            AppCommand::MountDrive { session } => match build_drivemount_args(&session, None) {
-                Ok(args) => match run_colab_command(&colab_bin, args).await {
-                    Ok(out) => {
-                        let _ = tx.send(AppEvent::LogLine(out.stdout));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
-                }
-            },
+            AppCommand::MountDrive { .. } => {}
             AppCommand::RunScript { session, path } => {
                 let res = if path.ends_with(".sh") {
                     build_remote_bash_args(&session, &path)
@@ -307,14 +505,16 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                     build_exec_file_args(&session, Path::new(&path))
                 };
                 match res {
-                    Ok(args) => match run_colab_command(&colab_bin, args).await {
-                        Ok(out) => {
-                            let _ = tx.send(AppEvent::LogLine(out.stdout));
-                        }
-                        Err(e) => {
+                    Ok(args) => {
+                        let tx_line = tx.clone();
+                        if let Err(e) = run_colab_command_streaming(&colab_bin, args, move |line| {
+                            let _ = tx_line.send(AppEvent::LogLine(line));
+                        })
+                        .await
+                        {
                             let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
                         }
-                    },
+                    }
                     Err(e) => {
                         let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
                     }
@@ -327,7 +527,12 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
             } => match build_upload_args(&session, Path::new(&local), &remote) {
                 Ok(args) => match run_colab_command(&colab_bin, args).await {
                     Ok(out) => {
-                        let _ = tx.send(AppEvent::LogLine(out.stdout));
+                        let _ = tx.send(AppEvent::LogLine(format!(
+                            "Uploaded '{local}' -> '{remote}'."
+                        )));
+                        if !out.stdout.trim().is_empty() {
+                            let _ = tx.send(AppEvent::LogLine(out.stdout));
+                        }
                     }
                     Err(e) => {
                         let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
@@ -344,7 +549,16 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
             } => match build_download_args(&session, &remote, Path::new(&local)) {
                 Ok(args) => match run_colab_command(&colab_bin, args).await {
                     Ok(out) => {
-                        let _ = tx.send(AppEvent::LogLine(out.stdout));
+                        let dest = std::env::current_dir()
+                            .map(|d| d.join(&local))
+                            .unwrap_or_else(|_| PathBuf::from(&local));
+                        let _ = tx.send(AppEvent::LogLine(format!(
+                            "Downloaded '{remote}' -> '{}'.",
+                            dest.display()
+                        )));
+                        if !out.stdout.trim().is_empty() {
+                            let _ = tx.send(AppEvent::LogLine(out.stdout));
+                        }
                     }
                     Err(e) => {
                         let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
@@ -371,10 +585,23 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                         tracker.set(Some(session.clone()));
                         let _ = tx.send(AppEvent::SessionProvisioned(session.clone()));
 
-                        if manifest.mount_drive
-                            && let Ok(args) = build_drivemount_args(&session, None)
-                        {
-                            let _ = run_colab_command(&colab_bin, args).await;
+                        if manifest.mount_drive {
+                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                            if drive_mount_tx.send((session.clone(), reply_tx)).is_err()
+                                || reply_rx.await != Ok(true)
+                            {
+                                let _ = tx.send(AppEvent::ErrorMessage(
+                                    "Google Drive mount failed or was cancelled; stopping workflow."
+                                        .to_owned(),
+                                ));
+                                if manifest.auto_stop_on_complete {
+                                    tunnels.lock().await.close_all().await;
+                                    let _ = runner.stop_session(&session).await;
+                                    tracker.set(None);
+                                    let _ = tx.send(AppEvent::SessionStopped(session));
+                                }
+                                return;
+                            }
                         }
 
                         if let Ok(up_args) = build_upload_args(
@@ -399,22 +626,21 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                                     manifest.remote_script.clone(),
                                 ];
                                 ssh_args.extend(wf_args);
-                                match run_colab_command(&colab_bin, ssh_args).await {
-                                    Ok(out) => {
-                                        for line in out.stdout.lines() {
-                                            if let Some(ev) =
-                                                colab_tui::workflows::progress::parse_progress_line(
-                                                    line,
-                                                )
-                                            {
-                                                let _ = tx.send(AppEvent::WorkflowProgress(ev));
-                                            }
-                                            let _ = tx.send(AppEvent::LogLine(line.to_owned()));
+                                let tx_line = tx.clone();
+                                if let Err(e) =
+                                    run_colab_command_streaming(&colab_bin, ssh_args, move |line| {
+                                        if let Some(ev) =
+                                            colab_tui::workflows::progress::parse_progress_line(
+                                                &line,
+                                            )
+                                        {
+                                            let _ = tx_line.send(AppEvent::WorkflowProgress(ev));
                                         }
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
-                                    }
+                                        let _ = tx_line.send(AppEvent::LogLine(line));
+                                    })
+                                    .await
+                                {
+                                    let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
                                 }
                             }
                             Err(e) => {
@@ -479,14 +705,14 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
             }
             AppCommand::InstallColabCli => {
                 let output = tokio::process::Command::new("uv")
-                    .args(["tool", "install", "google-colab-cli"])
+                    .args(["tool", "install", "--upgrade", "google-colab-cli"])
                     .kill_on_drop(true)
                     .output()
                     .await;
                 match output {
                     Ok(out) if out.status.success() => {
                         let _ = tx.send(AppEvent::LogLine(
-                            "Installed google-colab-cli via uv. Press [l] to sign in.".to_owned(),
+                            "google-colab-cli installed/up to date via uv.".to_owned(),
                         ));
                     }
                     Ok(out) => {
@@ -504,7 +730,8 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
                 match cfg.save_to_path(&path) {
                     Ok(()) => {
                         let _ = tx.send(AppEvent::LogLine(format!(
-                            "Saved preferences to {}",
+                            "Saved user profile '{}' to {}",
+                            cfg.profile_name,
                             path.display()
                         )));
                     }
@@ -588,4 +815,40 @@ fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerC
             AppCommand::OpenInteractiveSsh { .. } | AppCommand::GoogleAuthLogin => {}
         }
     });
+}
+
+#[cfg(windows)]
+fn maybe_relaunch_in_acrylic_wt() -> bool {
+    if std::env::args().any(|a| a == "--in-place")
+        || std::env::var_os("CI").is_some()
+        || std::env::var_os("TERM_PROGRAM").is_some()
+    {
+        return false;
+    }
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let fragment = PathBuf::from(local_app_data)
+        .join("Microsoft")
+        .join("Windows Terminal")
+        .join("Fragments")
+        .join("colab-tui")
+        .join("termi-colab.json");
+    if !fragment.exists() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    std::process::Command::new("wt.exe")
+        .args(["-w", "new", "-p", "termi-colab", "--title", "termi-colab"])
+        .arg(exe)
+        .arg("--in-place")
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+fn maybe_relaunch_in_acrylic_wt() -> bool {
+    false
 }

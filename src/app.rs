@@ -9,7 +9,7 @@ use crate::assistant::{AgentProfile, AgentWorkspaceManifest, discover_agent_work
 use crate::colab::parser::{
     GpuMetrics, SessionInfo, UsageTelemetry, VmStats, detect_orphan_sessions,
 };
-use crate::config::{AppConfig, GpuTier, resolve_colab_binary};
+use crate::config::{AppConfig, GpuTier, RuntimeSecrets, resolve_colab_binary};
 use crate::security::redact_secrets;
 use crate::watchdog::IdleWatchdog;
 use crate::workflows::progress::{ProgressTracker, WorkflowProgressEvent, parse_progress_line};
@@ -51,11 +51,17 @@ pub enum InputMode {
     AgentPrompt,
     CreateWorkflow,
     CreateAgent,
+    EditProfileName,
+    EditOpenAiKey,
+    EditOpenAiEndpoint,
+    EditHfToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
-    RefreshTelemetry,
+    RefreshTelemetry {
+        silent: bool,
+    },
     ProvisionSession {
         gpu: GpuTier,
         high_mem: bool,
@@ -105,6 +111,8 @@ pub enum AppCommand {
     GoogleAuthLogin,
     InstallColabCli,
     SaveUserConfig(AppConfig),
+    SaveOpenAiKey(Option<String>),
+    SaveHfToken(Option<String>),
     CreateCustomWorkflow(WorkflowManifest),
     CreateCustomAgent {
         profile: AgentProfile,
@@ -132,17 +140,46 @@ pub enum AppEvent {
     AgentStreamDone,
     AgentProposedAction(ProposedExternalAction),
     LogLine(String),
+    LogProgressLine(String),
     ErrorMessage(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkstationFocus {
+    #[default]
+    Gpu,
+    Ports,
+    Logs,
+}
+
+impl WorkstationFocus {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Gpu => Self::Ports,
+            Self::Ports => Self::Logs,
+            Self::Logs => Self::Gpu,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Gpu => Self::Logs,
+            Self::Ports => Self::Gpu,
+            Self::Logs => Self::Ports,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub config: AppConfig,
     pub active_view: ActiveView,
+    pub workstation_focus: WorkstationFocus,
     pub input_mode: InputMode,
     pub input_buffer: String,
     pub gpu_options: [GpuTier; 5],
     pub selected_gpu_idx: usize,
+    pub selected_port_idx: usize,
     pub high_mem: bool,
     pub active_session: Option<String>,
     pub usage: Option<UsageTelemetry>,
@@ -164,10 +201,15 @@ pub struct AppState {
     pub approval_gate: ApprovalGate,
     pub selected_setting_idx: usize,
     pub colab_cli_display: String,
+    pub openai_key_display: String,
+    pub hf_token_display: String,
     pub show_splash: bool,
+    pub show_help: bool,
     pub logs: Vec<String>,
     pub log_filter: String,
     pub log_scroll: usize,
+    pub log_follow: bool,
+    last_log_was_cr: bool,
     pub status_banner: String,
     pub watchdog: IdleWatchdog,
     pub should_quit: bool,
@@ -195,9 +237,13 @@ impl AppState {
         let colab_cli_display = resolve_colab_binary(config.colab_bin.as_deref())
             .display()
             .to_string();
+        let secrets = RuntimeSecrets::load_with_env();
+        let openai_key_display = RuntimeSecrets::mask_secret(secrets.openai_api_key());
+        let hf_token_display = RuntimeSecrets::mask_secret(secrets.hf_token());
         Self {
             config,
             active_view: ActiveView::Workstation,
+            workstation_focus: WorkstationFocus::Gpu,
             input_mode: InputMode::Normal,
             input_buffer: String::new(),
             gpu_options: [
@@ -208,6 +254,7 @@ impl AppState {
                 GpuTier::G4,
             ],
             selected_gpu_idx,
+            selected_port_idx: 0,
             high_mem,
             active_session: None,
             usage: None,
@@ -229,10 +276,15 @@ impl AppState {
             approval_gate: ApprovalGate::Idle,
             selected_setting_idx: 0,
             colab_cli_display,
+            openai_key_display,
+            hf_token_display,
             show_splash: false,
+            show_help: false,
             logs: Vec::new(),
             log_filter: String::new(),
             log_scroll: 0,
+            log_follow: true,
+            last_log_was_cr: false,
             status_banner: "Ready".to_owned(),
             watchdog,
             should_quit: false,
@@ -240,13 +292,24 @@ impl AppState {
     }
 
     pub fn with_splash(config: AppConfig) -> Self {
+        let show = config.show_splash_on_start;
         let mut state = Self::new(config);
-        state.show_splash = true;
+        state.show_splash = show;
         state
     }
 
     pub fn selected_gpu(&self) -> GpuTier {
         self.gpu_options[self.selected_gpu_idx]
+    }
+
+    pub fn all_ports(&self) -> Vec<u16> {
+        let mut ports = self.config.default_port_forwards.clone();
+        for &port in &self.active_tunnel_ports {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+        ports
     }
 
     pub fn active_session_name(&self) -> Option<&str> {
@@ -262,11 +325,28 @@ impl AppState {
     }
 
     pub fn push_log(&mut self, line: &str) {
+        self.last_log_was_cr = false;
         let redacted = redact_secrets(line);
         self.logs.push(redacted);
         if self.logs.len() > MAX_LOG_LINES {
             let drain = self.logs.len() - MAX_LOG_LINES;
             self.logs.drain(0..drain);
+        }
+    }
+
+    pub fn push_log_progress(&mut self, line: &str) {
+        let redacted = redact_secrets(line);
+        if self.last_log_was_cr
+            && let Some(last) = self.logs.last_mut()
+        {
+            *last = redacted;
+        } else {
+            self.logs.push(redacted);
+            if self.logs.len() > MAX_LOG_LINES {
+                let drain = self.logs.len() - MAX_LOG_LINES;
+                self.logs.drain(0..drain);
+            }
+            self.last_log_was_cr = true;
         }
     }
 
@@ -305,6 +385,16 @@ impl AppState {
                 _ => Vec::new(),
             };
         }
+        if self.show_help {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.show_help = false;
+                    Vec::new()
+                }
+                KeyCode::Char('q') => self.trigger_quit(),
+                _ => Vec::new(),
+            };
+        }
         if self.input_mode != InputMode::Normal {
             return self.handle_input_key(key);
         }
@@ -336,7 +426,15 @@ impl AppState {
         let mode = std::mem::take(&mut self.input_mode);
         self.input_buffer.clear();
 
-        if value.is_empty() && mode != InputMode::FilterLogs {
+        if value.is_empty()
+            && !matches!(
+                mode,
+                InputMode::FilterLogs
+                    | InputMode::EditOpenAiKey
+                    | InputMode::EditOpenAiEndpoint
+                    | InputMode::EditHfToken
+            )
+        {
             return Vec::new();
         }
 
@@ -347,30 +445,34 @@ impl AppState {
                 self.log_scroll = 0;
                 Vec::new()
             }
-            InputMode::RunScriptPath => self
-                .active_session
-                .clone()
-                .map(|session| {
-                    vec![AppCommand::RunScript {
-                        session,
-                        path: value,
-                    }]
-                })
-                .unwrap_or_default(),
+            InputMode::RunScriptPath => {
+                let Some(session) = self.active_session.clone() else {
+                    return Vec::new();
+                };
+                let clean = strip_quotes(&value).to_owned();
+                self.status_banner = format!("Running {clean}...");
+                self.push_log(&format!("Running script '{clean}' on '{session}'..."));
+                vec![AppCommand::RunScript {
+                    session,
+                    path: clean,
+                }]
+            }
             InputMode::UploadLocalPath => {
                 let Some(session) = self.active_session.clone() else {
                     return Vec::new();
                 };
-                let remote = {
-                    let filename = std::path::Path::new(&value)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("upload.bin");
-                    format!("/content/{filename}")
-                };
+                let clean = strip_quotes(&value).to_owned();
+                let filename = clean
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("upload.bin");
+                let remote = format!("/content/{filename}");
+                self.status_banner = format!("Uploading -> {remote}...");
+                self.push_log(&format!("Uploading '{clean}' -> '{remote}'..."));
                 vec![AppCommand::UploadFile {
                     session,
-                    local: value,
+                    local: clean,
                     remote,
                 }]
             }
@@ -378,14 +480,23 @@ impl AppState {
                 let Some(session) = self.active_session.clone() else {
                     return Vec::new();
                 };
-                let local = value
+                let clean = strip_quotes(&value);
+                let remote = if clean.starts_with('/') {
+                    clean.to_owned()
+                } else {
+                    format!("/content/{clean}")
+                };
+                let local = remote
                     .rsplit('/')
                     .next()
+                    .filter(|n| !n.is_empty())
                     .unwrap_or("download.bin")
                     .to_owned();
+                self.status_banner = format!("Downloading {remote}...");
+                self.push_log(&format!("Downloading '{remote}' -> '{local}'..."));
                 vec![AppCommand::DownloadFile {
                     session,
-                    remote: value,
+                    remote,
                     local,
                 }]
             }
@@ -394,7 +505,13 @@ impl AppState {
                     return Vec::new();
                 };
                 match value.parse::<u16>() {
-                    Ok(port) => vec![AppCommand::ToggleTunnel { session, port }],
+                    Ok(port) => {
+                        self.status_banner = format!("Forwarding 127.0.0.1:{port}...");
+                        self.push_log(&format!(
+                            "Forwarding custom port 127.0.0.1:{port} -> VM:{port}..."
+                        ));
+                        vec![AppCommand::ToggleTunnel { session, port }]
+                    }
                     Err(_) => {
                         self.status_banner = format!("Invalid port: {value}");
                         Vec::new()
@@ -415,7 +532,11 @@ impl AppState {
                 self.agent_transcript.push(format!("[you]: {value}"));
                 self.agent_transcript.push(format!("[{}]: ", agent.id));
                 vec![AppCommand::SendAgentPrompt {
-                    endpoint_url: ws.endpoint_url.clone(),
+                    endpoint_url: self
+                        .config
+                        .openai_base_url
+                        .clone()
+                        .unwrap_or_else(|| ws.endpoint_url.clone()),
                     model: ws.model.clone(),
                     agent_id: agent.id.clone(),
                     system_prompt: agent.resolve_system_prompt(),
@@ -424,6 +545,74 @@ impl AppState {
             }
             InputMode::CreateWorkflow => self.parse_create_workflow_input(&value),
             InputMode::CreateAgent => self.parse_create_agent_input(&value),
+            InputMode::EditProfileName => {
+                let clean: String = value
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+                    .take(32)
+                    .collect();
+                let clean = clean.trim().to_owned();
+                if clean.is_empty() {
+                    self.status_banner =
+                        "Invalid profile name (use ASCII letters, numbers, -, _, .)".to_owned();
+                    return Vec::new();
+                }
+                self.config.profile_name = clean;
+                self.status_banner = format!("Saved profile '{}'", self.config.profile_name);
+                vec![AppCommand::SaveUserConfig(self.config.clone())]
+            }
+            InputMode::EditOpenAiKey => {
+                let opt = if value.is_empty() { None } else { Some(value) };
+                self.openai_key_display = RuntimeSecrets::mask_secret(opt.as_deref());
+                self.status_banner = if opt.is_some() {
+                    "Saved OpenAI API key to secrets.toml".to_owned()
+                } else {
+                    "Cleared OpenAI API key".to_owned()
+                };
+                vec![AppCommand::SaveOpenAiKey(opt)]
+            }
+            InputMode::EditHfToken => {
+                let opt = if value.is_empty() { None } else { Some(value) };
+                self.hf_token_display = RuntimeSecrets::mask_secret(opt.as_deref());
+                self.status_banner = if opt.is_some() {
+                    "Saved HuggingFace token to secrets.toml".to_owned()
+                } else {
+                    "Cleared HuggingFace token".to_owned()
+                };
+                vec![AppCommand::SaveHfToken(opt)]
+            }
+            InputMode::EditOpenAiEndpoint => {
+                if value.is_empty() {
+                    self.config.openai_base_url = None;
+                    self.status_banner = "Cleared OpenAI endpoint override".to_owned();
+                    return vec![AppCommand::SaveUserConfig(self.config.clone())];
+                }
+                match url::Url::parse(&value) {
+                    Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                        if parsed.scheme() == "https"
+                            && let Some(host) = parsed.host_str()
+                        {
+                            let host_l = host.to_ascii_lowercase();
+                            if !self
+                                .config
+                                .allowed_https_hosts
+                                .iter()
+                                .any(|h| h.eq_ignore_ascii_case(&host_l))
+                            {
+                                self.config.allowed_https_hosts.push(host_l);
+                            }
+                        }
+                        self.config.openai_base_url = Some(value);
+                        self.status_banner = "Saved OpenAI endpoint override".to_owned();
+                        vec![AppCommand::SaveUserConfig(self.config.clone())]
+                    }
+                    _ => {
+                        self.status_banner =
+                            "Invalid URL (expected http://... or https://...)".to_owned();
+                        Vec::new()
+                    }
+                }
+            }
         }
     }
 
@@ -524,6 +713,14 @@ impl AppState {
                 self.active_view = self.active_view.next();
                 Vec::new()
             }
+            KeyCode::Char('0') => {
+                self.show_splash = true;
+                Vec::new()
+            }
+            KeyCode::Char('?') => {
+                self.show_help = !self.show_help;
+                Vec::new()
+            }
             KeyCode::Char('q') => self.trigger_quit(),
             KeyCode::Char('j') | KeyCode::Down => {
                 self.move_down();
@@ -533,11 +730,22 @@ impl AppState {
                 self.move_up();
                 Vec::new()
             }
+            KeyCode::PageUp => {
+                self.log_follow = false;
+                self.log_scroll = self.log_scroll.saturating_sub(10);
+                Vec::new()
+            }
+            KeyCode::PageDown => {
+                self.log_scroll = self.log_scroll.saturating_add(10);
+                Vec::new()
+            }
             KeyCode::Char('g') => {
+                self.log_follow = false;
                 self.log_scroll = 0;
                 Vec::new()
             }
             KeyCode::Char('G') => {
+                self.log_follow = true;
                 self.log_scroll = self.filtered_logs().len().saturating_sub(1);
                 Vec::new()
             }
@@ -546,10 +754,33 @@ impl AppState {
                 self.input_buffer = self.log_filter.clone();
                 Vec::new()
             }
-            KeyCode::Char('r') => vec![AppCommand::RefreshTelemetry],
-            KeyCode::Char('h') => {
-                self.high_mem = !self.high_mem;
-                Vec::new()
+            KeyCode::Char('r') => {
+                self.workflows = discover_workflows(&self.config.workspace_dirs);
+                if self.workflows.is_empty() {
+                    self.selected_workflow_idx = 0;
+                    self.workflow_option_indices.clear();
+                } else {
+                    self.selected_workflow_idx =
+                        self.selected_workflow_idx.min(self.workflows.len() - 1);
+                    let default_opts =
+                        self.workflows[self.selected_workflow_idx].default_selected_options();
+                    if self.workflow_option_indices.len() != default_opts.len() {
+                        self.workflow_option_indices = default_opts;
+                    }
+                }
+                self.agent_workspaces = discover_agent_workspaces(
+                    &self.config.workspace_dirs,
+                    &self.config.allowed_https_hosts,
+                );
+                if self.agent_workspaces.is_empty() {
+                    self.selected_agent_idx = 0;
+                } else {
+                    self.selected_agent_idx =
+                        self.selected_agent_idx.min(self.agent_workspaces.len() - 1);
+                }
+                self.status_banner = "Refreshing telemetry & workspaces...".to_owned();
+                self.push_log("Refreshing Colab telemetry & workspaces...");
+                vec![AppCommand::RefreshTelemetry { silent: false }]
             }
             _ => self.handle_view_action(key.code),
         }
@@ -557,65 +788,150 @@ impl AppState {
 
     fn handle_view_action(&mut self, code: KeyCode) -> Vec<AppCommand> {
         match (self.active_view, code) {
-            (ActiveView::Workstation, KeyCode::Char('p')) => vec![AppCommand::ProvisionSession {
-                gpu: self.selected_gpu(),
-                high_mem: self.high_mem,
-            }],
-            (ActiveView::Workstation, KeyCode::Char('x')) => self
-                .active_session
-                .clone()
-                .map(|session| {
+            (ActiveView::Workstation, KeyCode::Char('h')) => {
+                self.high_mem = !self.high_mem;
+                Vec::new()
+            }
+            (ActiveView::Workstation, KeyCode::Char('p')) => {
+                if let Some(existing) = self.active_session.clone() {
+                    self.status_banner =
+                        format!("Already connected to '{existing}' — press [x] to stop first");
+                    self.push_log(&format!(
+                        "Session '{existing}' is already active — press [s] for SSH, [e] to run a script, or [x] to stop it first."
+                    ));
+                    return Vec::new();
+                }
+                let gpu = self.selected_gpu();
+                let high_mem = self.high_mem;
+                self.status_banner = format!("Provisioning {gpu:?}...");
+                self.push_log(&format!(
+                    "Provisioning Colab {gpu:?} VM (high-mem: {}) — this may take 15-45s...",
+                    if high_mem { "ON" } else { "OFF" }
+                ));
+                vec![AppCommand::ProvisionSession { gpu, high_mem }]
+            }
+            (ActiveView::Workstation, KeyCode::Char('x')) => {
+                if let Some(session) = self.active_session.clone() {
+                    self.status_banner = format!("Stopping {session}...");
+                    self.push_log(&format!("Stopping session '{session}'..."));
                     vec![
                         AppCommand::CloseAllTunnels,
                         AppCommand::StopSession { session },
                     ]
-                })
-                .unwrap_or_default(),
-            (ActiveView::Workstation, KeyCode::Char('s')) => self
-                .active_session
-                .clone()
-                .map(|session| vec![AppCommand::OpenInteractiveSsh { session }])
-                .unwrap_or_default(),
-            (ActiveView::Workstation, KeyCode::Char('m')) => self
-                .active_session
-                .clone()
-                .map(|session| vec![AppCommand::MountDrive { session }])
-                .unwrap_or_default(),
+                } else {
+                    self.status_banner = "No active VM — press [p] to provision first".to_owned();
+                    self.push_log("No active VM — press [p] to provision first.");
+                    Vec::new()
+                }
+            }
+            (ActiveView::Workstation, KeyCode::Char('s')) => {
+                if let Some(session) = self.active_session.clone() {
+                    vec![AppCommand::OpenInteractiveSsh { session }]
+                } else {
+                    self.status_banner = "No active VM — press [p] to provision first".to_owned();
+                    self.push_log("No active VM — press [p] to provision first.");
+                    Vec::new()
+                }
+            }
+            (ActiveView::Workstation, KeyCode::Char('m')) => {
+                if let Some(session) = self.active_session.clone() {
+                    self.status_banner = "Mounting Google Drive...".to_owned();
+                    self.push_log("Mounting Google Drive...");
+                    vec![AppCommand::MountDrive { session }]
+                } else {
+                    self.status_banner = "No active VM — press [p] to provision first".to_owned();
+                    self.push_log("No active VM — press [p] to provision first.");
+                    Vec::new()
+                }
+            }
             (ActiveView::Workstation, KeyCode::Char('e')) => {
+                if self.active_session.is_none() {
+                    self.status_banner = "No active VM — press [p] to provision first".to_owned();
+                    self.push_log("No active VM — press [p] to provision first.");
+                    return Vec::new();
+                }
                 self.input_mode = InputMode::RunScriptPath;
                 Vec::new()
             }
             (ActiveView::Workstation, KeyCode::Char('u')) => {
+                if self.active_session.is_none() {
+                    self.status_banner = "No active VM — press [p] to provision first".to_owned();
+                    self.push_log("No active VM — press [p] to provision first.");
+                    return Vec::new();
+                }
                 self.input_mode = InputMode::UploadLocalPath;
                 Vec::new()
             }
             (ActiveView::Workstation, KeyCode::Char('d')) => {
+                if self.active_session.is_none() {
+                    self.status_banner = "No active VM — press [p] to provision first".to_owned();
+                    self.push_log("No active VM — press [p] to provision first.");
+                    return Vec::new();
+                }
                 self.input_mode = InputMode::DownloadRemotePath;
                 Vec::new()
             }
             (ActiveView::Workstation, KeyCode::Char('t')) => {
+                if self.active_session.is_none() {
+                    self.status_banner = "No active VM — press [p] to provision first".to_owned();
+                    self.push_log("No active VM — press [p] to provision first.");
+                    return Vec::new();
+                }
                 self.input_mode = InputMode::CustomTunnelPort;
                 Vec::new()
             }
-            (ActiveView::Workstation, KeyCode::Char('f')) => {
-                if let (Some(session), Some(&port)) = (
-                    self.active_session.clone(),
-                    self.config.default_port_forwards.first(),
-                ) {
-                    vec![AppCommand::ToggleTunnel { session, port }]
+            (ActiveView::Workstation, KeyCode::Right | KeyCode::Char(']')) => {
+                self.workstation_focus = self.workstation_focus.next();
+                self.status_banner = match self.workstation_focus {
+                    WorkstationFocus::Gpu => {
+                        "Focus: GPU Tiers ([j/k] select, [p] provision)".to_owned()
+                    }
+                    WorkstationFocus::Ports => {
+                        "Focus: SSH Ports ([j/k] select, [f]/[Enter] toggle)".to_owned()
+                    }
+                    WorkstationFocus::Logs => {
+                        "Focus: Live Output ([j/k] scroll, [g/G] top/tail)".to_owned()
+                    }
+                };
+                Vec::new()
+            }
+            (ActiveView::Workstation, KeyCode::Left | KeyCode::Char('[')) => {
+                self.workstation_focus = self.workstation_focus.prev();
+                self.status_banner = match self.workstation_focus {
+                    WorkstationFocus::Gpu => {
+                        "Focus: GPU Tiers ([j/k] select, [p] provision)".to_owned()
+                    }
+                    WorkstationFocus::Ports => {
+                        "Focus: SSH Ports ([j/k] select, [f]/[Enter] toggle)".to_owned()
+                    }
+                    WorkstationFocus::Logs => {
+                        "Focus: Live Output ([j/k] scroll, [g/G] top/tail)".to_owned()
+                    }
+                };
+                Vec::new()
+            }
+            (ActiveView::Workstation, KeyCode::Char('f')) => self.toggle_selected_port(),
+            (ActiveView::Workstation, KeyCode::Enter)
+                if self.workstation_focus == WorkstationFocus::Ports =>
+            {
+                self.toggle_selected_port()
+            }
+            (ActiveView::Metrics, KeyCode::Char('K') | KeyCode::Char('x')) => {
+                if let Some(s) = self.sessions.get(self.selected_session_idx) {
+                    let name = s.name.clone();
+                    self.status_banner = format!("Stopping '{name}'...");
+                    self.push_log(&format!("Stopping session '{name}'..."));
+                    let mut cmds = Vec::new();
+                    if self.active_session.as_deref() == Some(name.as_str()) {
+                        cmds.push(AppCommand::CloseAllTunnels);
+                    }
+                    cmds.push(AppCommand::KillOrphanSession { session: name });
+                    cmds
                 } else {
+                    self.status_banner = "No active sessions to stop".to_owned();
                     Vec::new()
                 }
             }
-            (ActiveView::Metrics, KeyCode::Char('K')) => self
-                .sessions
-                .get(self.selected_session_idx)
-                .map(|s| {
-                    vec![AppCommand::KillOrphanSession {
-                        session: s.name.clone(),
-                    }]
-                })
-                .unwrap_or_default(),
             (ActiveView::Workflows, KeyCode::Char('n')) => {
                 if let Some(wf) = self.selected_workflow()
                     && self.selected_option_group_idx + 1 < wf.options.len()
@@ -636,16 +952,28 @@ impl AppState {
                 self.cycle_workflow_option(false);
                 Vec::new()
             }
-            (ActiveView::Workflows, KeyCode::Enter) => self
-                .selected_workflow()
-                .cloned()
-                .map(|manifest| {
-                    vec![AppCommand::LaunchWorkflow {
-                        manifest,
-                        selected_options: self.workflow_option_indices.clone(),
-                    }]
-                })
-                .unwrap_or_default(),
+            (ActiveView::Workflows, KeyCode::Enter) => {
+                if self.active_session.is_some()
+                    || self.status_banner.starts_with("Launching ")
+                    || self.status_banner.starts_with("Provisioning ")
+                {
+                    self.status_banner =
+                        "A session/workflow is already active — wait or press [x] in [F1]"
+                            .to_owned();
+                    return Vec::new();
+                }
+                self.selected_workflow()
+                    .cloned()
+                    .map(|manifest| {
+                        self.status_banner = format!("Launching {}...", manifest.name);
+                        self.push_log(&format!("Launching workflow '{}'...", manifest.name));
+                        vec![AppCommand::LaunchWorkflow {
+                            manifest,
+                            selected_options: self.workflow_option_indices.clone(),
+                        }]
+                    })
+                    .unwrap_or_default()
+            }
             (ActiveView::Workflows, KeyCode::Char('a')) => {
                 self.input_mode = InputMode::CreateWorkflow;
                 Vec::new()
@@ -703,6 +1031,16 @@ impl AppState {
                     .push("[REJECTED]: Outgoing action cancelled.".to_owned());
                 Vec::new()
             }
+            (ActiveView::Settings, KeyCode::Char('n')) => {
+                self.input_mode = InputMode::EditProfileName;
+                self.input_buffer = self.config.profile_name.clone();
+                Vec::new()
+            }
+            (ActiveView::Settings, KeyCode::Enter) if self.selected_setting_idx == 0 => {
+                self.input_mode = InputMode::EditProfileName;
+                self.input_buffer = self.config.profile_name.clone();
+                Vec::new()
+            }
             (ActiveView::Settings, KeyCode::Right | KeyCode::Char(' ')) => {
                 self.cycle_setting(true);
                 Vec::new()
@@ -712,21 +1050,61 @@ impl AppState {
                 Vec::new()
             }
             (ActiveView::Settings, KeyCode::Char('l')) => vec![AppCommand::GoogleAuthLogin],
-            (ActiveView::Settings, KeyCode::Char('I')) => vec![AppCommand::InstallColabCli],
-            (ActiveView::Settings, KeyCode::Char('w')) => {
+            (ActiveView::Settings, KeyCode::Char('i') | KeyCode::Char('I')) => {
+                self.status_banner = "Installing/updating google-colab-cli via uv...".to_owned();
+                self.push_log("Installing/updating google-colab-cli via uv...");
+                vec![AppCommand::InstallColabCli]
+            }
+            (ActiveView::Settings, KeyCode::Char('k')) => {
+                self.input_mode = InputMode::EditOpenAiKey;
+                self.input_buffer.clear();
+                Vec::new()
+            }
+            (ActiveView::Settings, KeyCode::Char('u')) => {
+                self.input_mode = InputMode::EditOpenAiEndpoint;
+                self.input_buffer = self.config.openai_base_url.clone().unwrap_or_default();
+                Vec::new()
+            }
+            (ActiveView::Settings, KeyCode::Char('t')) => {
+                self.input_mode = InputMode::EditHfToken;
+                self.input_buffer.clear();
+                Vec::new()
+            }
+            (ActiveView::Settings, KeyCode::Char('w') | KeyCode::Char('s')) => {
+                self.status_banner = format!("Saved profile '{}'", self.config.profile_name);
                 vec![AppCommand::SaveUserConfig(self.config.clone())]
             }
             _ => Vec::new(),
         }
     }
 
+    fn toggle_selected_port(&mut self) -> Vec<AppCommand> {
+        let Some(session) = self.active_session.clone() else {
+            self.status_banner = "No active VM — press [p] to provision first".to_owned();
+            self.push_log("No active VM — press [p] to provision first.");
+            return Vec::new();
+        };
+        let Some(port) = self.all_ports().get(self.selected_port_idx).copied() else {
+            self.status_banner = "No port selected — press [t] for custom port".to_owned();
+            return Vec::new();
+        };
+        self.status_banner = format!("Toggling 127.0.0.1:{port}...");
+        self.push_log(&format!(
+            "Toggling SSH port forward 127.0.0.1:{port} -> VM:{port}..."
+        ));
+        vec![AppCommand::ToggleTunnel { session, port }]
+    }
+
     fn cycle_setting(&mut self, forward: bool) {
-        const ACCENTS: [&str; 6] = [
-            "#1793D1", "#7DCFFF", "#F4978E", "#73DACA", "#BB9AF7", "#F7768E",
+        const ACCENTS: [&str; 7] = [
+            "#1793D1", "#7DCFFF", "#F4978E", "#F2C57C", "#73DACA", "#BB9AF7", "#F7768E",
         ];
         const TIMEOUTS: [u64; 5] = [5, 10, 15, 30, 60];
         match self.selected_setting_idx {
             0 => {
+                self.status_banner = "Press [n] or [Enter] to rename User Profile".to_owned();
+            }
+            1 => {
                 let cur = ACCENTS
                     .iter()
                     .position(|a| a.eq_ignore_ascii_case(&self.config.theme_accent))
@@ -740,7 +1118,7 @@ impl AppState {
                 };
                 self.config.theme_accent = ACCENTS[next].to_owned();
             }
-            1 => {
+            2 => {
                 let cur = self
                     .gpu_options
                     .iter()
@@ -755,10 +1133,10 @@ impl AppState {
                 };
                 self.config.default_gpu = self.gpu_options[next];
             }
-            2 => {
+            3 => {
                 self.config.high_mem = !self.config.high_mem;
             }
-            _ => {
+            4 => {
                 let cur = TIMEOUTS
                     .iter()
                     .position(|t| *t == self.config.idle_timeout_mins)
@@ -771,6 +1149,9 @@ impl AppState {
                     cur - 1
                 };
                 self.config.idle_timeout_mins = TIMEOUTS[next];
+            }
+            _ => {
+                self.config.show_splash_on_start = !self.config.show_splash_on_start;
             }
         }
     }
@@ -801,11 +1182,24 @@ impl AppState {
 
     fn move_down(&mut self) {
         match self.active_view {
-            ActiveView::Workstation => {
-                if self.selected_gpu_idx + 1 < self.gpu_options.len() {
-                    self.selected_gpu_idx += 1;
+            ActiveView::Workstation => match self.workstation_focus {
+                WorkstationFocus::Gpu => {
+                    if self.selected_gpu_idx + 1 < self.gpu_options.len() {
+                        self.selected_gpu_idx += 1;
+                    }
                 }
-            }
+                WorkstationFocus::Ports => {
+                    let count = self.all_ports().len();
+                    if self.selected_port_idx + 1 < count {
+                        self.selected_port_idx += 1;
+                    }
+                }
+                WorkstationFocus::Logs => {
+                    if !self.log_follow {
+                        self.log_scroll = self.log_scroll.saturating_add(1);
+                    }
+                }
+            },
             ActiveView::Workflows if self.selected_workflow_idx + 1 < self.workflows.len() => {
                 self.selected_workflow_idx += 1;
                 self.selected_option_group_idx = 0;
@@ -825,7 +1219,7 @@ impl AppState {
                     self.selected_agent_idx += 1;
                 }
             }
-            ActiveView::Settings if self.selected_setting_idx < 3 => {
+            ActiveView::Settings if self.selected_setting_idx < 5 => {
                 self.selected_setting_idx += 1;
             }
             _ => {}
@@ -834,9 +1228,18 @@ impl AppState {
 
     fn move_up(&mut self) {
         match self.active_view {
-            ActiveView::Workstation => {
-                self.selected_gpu_idx = self.selected_gpu_idx.saturating_sub(1);
-            }
+            ActiveView::Workstation => match self.workstation_focus {
+                WorkstationFocus::Gpu => {
+                    self.selected_gpu_idx = self.selected_gpu_idx.saturating_sub(1);
+                }
+                WorkstationFocus::Ports => {
+                    self.selected_port_idx = self.selected_port_idx.saturating_sub(1);
+                }
+                WorkstationFocus::Logs => {
+                    self.log_follow = false;
+                    self.log_scroll = self.log_scroll.saturating_sub(1);
+                }
+            },
             ActiveView::Workflows => {
                 if self.selected_workflow_idx > 0 {
                     self.selected_workflow_idx -= 1;
@@ -875,6 +1278,9 @@ impl AppState {
                 if self.baseline_cu.is_none() {
                     self.baseline_cu = Some(usage.balance_cu);
                 }
+                if self.status_banner == "Refreshing telemetry..." {
+                    self.status_banner = format!("Refreshed ({:.2} CU)", usage.balance_cu);
+                }
                 self.usage = Some(usage);
             }
             AppEvent::SessionsUpdated(sessions) => {
@@ -884,15 +1290,20 @@ impl AppState {
                 self.sessions = sessions;
             }
             AppEvent::GpuMetricsUpdated(metrics) => {
-                self.gpu_metrics = Some(metrics);
+                if self.active_session.is_some() {
+                    self.gpu_metrics = Some(metrics);
+                }
             }
             AppEvent::VmStatsUpdated(vm) => {
-                self.vm_stats = Some(vm);
+                if self.active_session.is_some() {
+                    self.vm_stats = Some(vm);
+                }
             }
             AppEvent::SessionProvisioned(session) => {
                 self.active_session = Some(session.clone());
                 self.watchdog.attach_session(session.clone(), now);
                 self.status_banner = format!("Connected: {session}");
+                self.push_log(&format!("Connected to Colab session '{session}'."));
             }
             AppEvent::SessionStopped(session) => {
                 if self.active_session.as_deref() == Some(session.as_str()) {
@@ -902,10 +1313,17 @@ impl AppState {
                     self.active_tunnel_ports.clear();
                     self.watchdog.detach_session();
                 }
+                self.sessions.retain(|s| s.name != session);
+                self.selected_session_idx = self
+                    .selected_session_idx
+                    .min(self.sessions.len().saturating_sub(1));
                 self.status_banner = format!("Stopped: {session}");
+                self.push_log(&format!("Stopped Colab session '{session}'."));
             }
             AppEvent::TunnelsUpdated(ports) => {
                 self.active_tunnel_ports = ports;
+                let total = self.all_ports().len();
+                self.selected_port_idx = self.selected_port_idx.min(total.saturating_sub(1));
             }
             AppEvent::WorkflowProgress(ev) => {
                 self.watchdog.record_activity(now);
@@ -945,15 +1363,73 @@ impl AppState {
                 if let Some(ev) = parse_progress_line(&line) {
                     self.workflow_progress.update(ev);
                 }
+                if self.status_banner.starts_with("Installing")
+                    && line.starts_with("google-colab-cli")
+                {
+                    self.status_banner = line.clone();
+                }
                 self.push_log(&line);
+            }
+            AppEvent::LogProgressLine(line) => {
+                self.watchdog.record_activity(now);
+                self.push_log_progress(&line);
             }
             AppEvent::ErrorMessage(msg) => {
                 let redacted = redact_secrets(&msg);
-                self.status_banner = redacted.clone();
+                self.status_banner = banner_summary(&redacted);
                 self.push_log(&format!("[ERROR] {redacted}"));
             }
         }
     }
+}
+
+fn banner_summary(msg: &str) -> String {
+    let mut parts = Vec::new();
+    for line in msg.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_border = trimmed.chars().all(|c| {
+            matches!(
+                c,
+                '+' | '-'
+                    | '='
+                    | '─'
+                    | '┌'
+                    | '┐'
+                    | '└'
+                    | '┘'
+                    | '╭'
+                    | '╮'
+                    | '╰'
+                    | '╯'
+                    | '│'
+                    | '|'
+            )
+        });
+        if is_border {
+            continue;
+        }
+        let cleaned = trimmed.trim_matches(|c| matches!(c, '│' | '|')).trim();
+        if !cleaned.is_empty() {
+            parts.push(cleaned);
+        }
+    }
+    let joined = if parts.is_empty() {
+        msg.trim().to_owned()
+    } else {
+        parts.join(" ")
+    };
+    let mut out: String = joined.chars().take(72).collect();
+    if joined.chars().count() > 72 {
+        out.push_str("...");
+    }
+    out
+}
+
+fn strip_quotes(raw: &str) -> &str {
+    raw.trim().trim_matches(|c| c == '"' || c == '\'')
 }
 
 #[cfg(test)]
@@ -1039,6 +1515,7 @@ mod tests {
         state.handle_key(key(KeyCode::F(5)), now);
         assert_eq!(state.active_view, ActiveView::Settings);
 
+        state.handle_key(key(KeyCode::Down), now);
         state.handle_key(key(KeyCode::Right), now);
         assert_eq!(state.config.theme_accent, "#7DCFFF");
 
@@ -1048,8 +1525,60 @@ mod tests {
             Some(AppCommand::SaveUserConfig(_))
         ));
 
+        let save_s_cmds = state.handle_key(key(KeyCode::Char('s')), now);
+        assert!(matches!(
+            save_s_cmds.first(),
+            Some(AppCommand::SaveUserConfig(_))
+        ));
+
         let login_cmds = state.handle_key(key(KeyCode::Char('l')), now);
         assert_eq!(login_cmds, vec![AppCommand::GoogleAuthLogin]);
+    }
+
+    #[test]
+    fn settings_profile_rename_and_splash_toggle_work() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        state.handle_key(key(KeyCode::F(5)), now);
+
+        state.handle_key(key(KeyCode::Char('n')), now);
+        assert_eq!(state.input_mode, InputMode::EditProfileName);
+        state.input_buffer = "my-lab".to_owned();
+        let cmds = state.handle_key(key(KeyCode::Enter), now);
+        assert_eq!(state.config.profile_name, "my-lab");
+        assert!(matches!(cmds.first(), Some(AppCommand::SaveUserConfig(_))));
+
+        for _ in 0..5 {
+            state.handle_key(key(KeyCode::Down), now);
+        }
+        state.handle_key(key(KeyCode::Right), now);
+        assert!(!state.config.show_splash_on_start);
+    }
+
+    #[test]
+    fn provision_and_refresh_keys_emit_commands_and_log_feedback() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+
+        let p_cmds = state.handle_key(key(KeyCode::Char('p')), now);
+        assert_eq!(
+            p_cmds,
+            vec![AppCommand::ProvisionSession {
+                gpu: GpuTier::T4,
+                high_mem: false
+            }]
+        );
+        assert!(state.status_banner.contains("Provisioning"));
+        assert!(!state.logs.is_empty());
+
+        let r_cmds = state.handle_key(key(KeyCode::Char('r')), now);
+        assert_eq!(r_cmds, vec![AppCommand::RefreshTelemetry { silent: false }]);
+        assert_eq!(state.status_banner, "Refreshing telemetry & workspaces...");
+
+        state.active_session = Some("colab-t4".to_owned());
+        let dup_cmds = state.handle_key(key(KeyCode::Char('p')), now);
+        assert!(dup_cmds.is_empty());
+        assert!(state.status_banner.contains("Already connected"));
     }
 
     #[test]
@@ -1067,5 +1596,272 @@ mod tests {
             }
             other => panic!("expected CreateCustomAgent, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn splash_reopens_on_zero_key() {
+        let mut state = AppState::new(AppConfig::default());
+        assert!(!state.show_splash);
+        let now = Instant::now();
+        state.handle_key(key(KeyCode::Char('0')), now);
+        assert!(state.show_splash);
+    }
+
+    #[test]
+    fn metrics_view_stops_selected_session_on_x_or_shift_k_and_removes_it() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        state.active_view = ActiveView::Metrics;
+        state.active_session = Some("colab-t4".to_owned());
+        state.sessions = vec![crate::colab::parser::SessionInfo {
+            name: "colab-t4".to_owned(),
+            runtime_id: "gpu-t4-1".to_owned(),
+            hardware: "T4".to_owned(),
+            shape: "Standard".to_owned(),
+            variant: "GPU".to_owned(),
+            status: crate::colab::parser::KernelState::Idle,
+        }];
+
+        let x_cmds = state.handle_key(key(KeyCode::Char('x')), now);
+        assert_eq!(
+            x_cmds,
+            vec![
+                AppCommand::CloseAllTunnels,
+                AppCommand::KillOrphanSession {
+                    session: "colab-t4".to_owned()
+                }
+            ]
+        );
+        let k_cmds = state.handle_key(key(KeyCode::Char('K')), now);
+        assert_eq!(k_cmds, x_cmds);
+
+        state.apply_event(AppEvent::SessionStopped("colab-t4".to_owned()), now);
+        assert!(state.sessions.is_empty());
+        assert!(state.active_session.is_none());
+    }
+
+    #[test]
+    fn workstation_port_navigation_and_file_sync_inputs_work() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        state.active_session = Some("colab-t4".to_owned());
+
+        state.handle_key(key(KeyCode::Right), now);
+        assert_eq!(state.workstation_focus, WorkstationFocus::Ports);
+        state.handle_key(key(KeyCode::Char('j')), now);
+        assert_eq!(state.selected_port_idx, 1);
+
+        let toggle_cmds = state.handle_key(key(KeyCode::Enter), now);
+        assert_eq!(
+            toggle_cmds,
+            vec![AppCommand::ToggleTunnel {
+                session: "colab-t4".to_owned(),
+                port: 11434
+            }]
+        );
+
+        state.handle_key(key(KeyCode::Char('u')), now);
+        state.input_buffer = "\"C:\\data\\run.py\"".to_owned();
+        let up_cmds = state.handle_key(key(KeyCode::Enter), now);
+        assert_eq!(
+            up_cmds,
+            vec![AppCommand::UploadFile {
+                session: "colab-t4".to_owned(),
+                local: "C:\\data\\run.py".to_owned(),
+                remote: "/content/run.py".to_owned()
+            }]
+        );
+
+        state.handle_key(key(KeyCode::Char('d')), now);
+        state.input_buffer = "out.csv".to_owned();
+        let dl_cmds = state.handle_key(key(KeyCode::Enter), now);
+        assert_eq!(
+            dl_cmds,
+            vec![AppCommand::DownloadFile {
+                session: "colab-t4".to_owned(),
+                remote: "/content/out.csv".to_owned(),
+                local: "out.csv".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn help_modal_toggles_on_question_mark_and_closes_on_esc() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        assert!(!state.show_help);
+
+        state.handle_key(key(KeyCode::Char('?')), now);
+        assert!(state.show_help);
+
+        state.handle_key(key(KeyCode::Esc), now);
+        assert!(!state.show_help);
+    }
+
+    #[test]
+    fn stale_gpu_metrics_ignored_without_active_session() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        state.apply_event(
+            AppEvent::GpuMetricsUpdated(crate::colab::parser::GpuMetrics {
+                name: "NVIDIA L4".to_owned(),
+                vram_used_mib: 0,
+                vram_total_mib: 23034,
+                utilization_pct: 0,
+                temperature_c: 45,
+                power_draw_w: None,
+            }),
+            now,
+        );
+        assert!(state.gpu_metrics.is_none());
+    }
+
+    #[test]
+    fn error_message_banner_skips_rich_box_borders() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        let raw = "colab command failed (exit Some(1)):\n+------------------+\n| Backend not found |\n+------------------+";
+        state.apply_event(AppEvent::ErrorMessage(raw.to_owned()), now);
+        assert!(!state.status_banner.contains("+--"));
+        assert!(state.status_banner.contains("Backend not found"));
+    }
+
+    #[test]
+    fn settings_lowercase_i_triggers_install() {
+        let mut state = AppState::new(AppConfig::default());
+        state.active_view = ActiveView::Settings;
+        let cmds = state.handle_key(key(KeyCode::Char('i')), Instant::now());
+        assert_eq!(cmds, vec![AppCommand::InstallColabCli]);
+        assert!(state.status_banner.contains("Installing/updating"));
+    }
+
+    #[test]
+    fn refresh_key_reloads_workflows_from_workspace_dirs() {
+        let root = std::env::temp_dir().join("colab_tui_app_refresh_wf_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let ws_dir = root.join("workspaces");
+        std::fs::create_dir_all(&ws_dir).expect("create ws_dir");
+
+        let cfg = AppConfig {
+            workspace_dirs: vec![ws_dir.clone()],
+            ..AppConfig::default()
+        };
+        let mut state = AppState::new(cfg);
+        assert!(state.workflows.is_empty());
+
+        let sub_dir = ws_dir.join("demo");
+        std::fs::create_dir_all(&sub_dir).expect("create sub_dir");
+        std::fs::write(
+            sub_dir.join("workflow.toml"),
+            "id = \"demo-wf\"\nname = \"Demo\"\nlocal_script = \"demo.py\"\nremote_script = \"/content/demo.py\"\n",
+        )
+        .expect("write workflow");
+
+        let cmds = state.handle_key(key(KeyCode::Char('r')), Instant::now());
+        assert_eq!(cmds, vec![AppCommand::RefreshTelemetry { silent: false }]);
+        assert_eq!(state.workflows.len(), 1);
+        assert_eq!(state.workflows[0].id, "demo-wf");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workflow_enter_blocks_duplicate_launch_when_session_active() {
+        let mut state = AppState::new(AppConfig::default());
+        state.active_view = ActiveView::Workflows;
+        state.workflows = vec![crate::workflows::WorkflowManifest {
+            id: "demo-wf".to_owned(),
+            name: "Demo".to_owned(),
+            description: String::new(),
+            gpu: GpuTier::Cpu,
+            high_mem: false,
+            mount_drive: false,
+            auto_stop_on_complete: true,
+            local_script: std::path::PathBuf::from("demo.py"),
+            remote_script: "/content/demo.py".to_owned(),
+            runner_args_template: Vec::new(),
+            servers: Vec::new(),
+            options: Vec::new(),
+        }];
+        state.active_session = Some("wf-demo-wf".to_owned());
+        let cmds = state.handle_key(key(KeyCode::Enter), Instant::now());
+        assert!(cmds.is_empty());
+        assert!(state.status_banner.contains("already active"));
+    }
+
+    #[test]
+    fn workstation_logs_focus_scrolling_and_cr_progress_work() {
+        let mut state = AppState::new(AppConfig::default());
+        let now = Instant::now();
+        assert!(state.log_follow);
+
+        state.apply_event(AppEvent::LogProgressLine("Fetching 10%".to_owned()), now);
+        state.apply_event(AppEvent::LogProgressLine("Fetching 50%".to_owned()), now);
+        assert_eq!(state.logs.len(), 1);
+        assert_eq!(state.logs[0], "Fetching 50%");
+
+        state.apply_event(AppEvent::LogLine("Done line".to_owned()), now);
+        assert_eq!(state.logs.len(), 2);
+
+        state.handle_key(key(KeyCode::Right), now);
+        assert_eq!(state.workstation_focus, WorkstationFocus::Ports);
+        state.handle_key(key(KeyCode::Right), now);
+        assert_eq!(state.workstation_focus, WorkstationFocus::Logs);
+
+        state.handle_key(key(KeyCode::PageUp), now);
+        assert!(!state.log_follow);
+        state.handle_key(key(KeyCode::Char('G')), now);
+        assert!(state.log_follow);
+        state.handle_key(key(KeyCode::Char('g')), now);
+        assert!(!state.log_follow);
+        assert_eq!(state.log_scroll, 0);
+    }
+
+    #[test]
+    fn settings_openai_and_hf_inputs_emit_save_commands() {
+        let mut state = AppState::new(AppConfig::default());
+        state.active_view = ActiveView::Settings;
+        let now = Instant::now();
+
+        state.handle_key(key(KeyCode::Char('k')), now);
+        assert_eq!(state.input_mode, InputMode::EditOpenAiKey);
+        for c in "sk-test1234abcd".chars() {
+            state.handle_key(key(KeyCode::Char(c)), now);
+        }
+        let cmds = state.handle_key(key(KeyCode::Enter), now);
+        assert_eq!(
+            cmds,
+            vec![AppCommand::SaveOpenAiKey(Some("sk-test1234abcd".to_owned()))]
+        );
+        assert_eq!(state.openai_key_display, "Set (••••abcd)");
+
+        state.handle_key(key(KeyCode::Char('t')), now);
+        assert_eq!(state.input_mode, InputMode::EditHfToken);
+        for c in "hf_secret9999".chars() {
+            state.handle_key(key(KeyCode::Char(c)), now);
+        }
+        let cmds = state.handle_key(key(KeyCode::Enter), now);
+        assert_eq!(
+            cmds,
+            vec![AppCommand::SaveHfToken(Some("hf_secret9999".to_owned()))]
+        );
+        assert_eq!(state.hf_token_display, "Set (••••9999)");
+
+        state.handle_key(key(KeyCode::Char('u')), now);
+        assert_eq!(state.input_mode, InputMode::EditOpenAiEndpoint);
+        for c in "https://api.openai.com/v1/chat/completions".chars() {
+            state.handle_key(key(KeyCode::Char(c)), now);
+        }
+        let cmds = state.handle_key(key(KeyCode::Enter), now);
+        assert!(matches!(cmds.first(), Some(AppCommand::SaveUserConfig(_))));
+        assert_eq!(
+            state.config.openai_base_url.as_deref(),
+            Some("https://api.openai.com/v1/chat/completions")
+        );
+        assert!(
+            state
+                .config
+                .allowed_https_hosts
+                .contains(&"api.openai.com".to_owned())
+        );
     }
 }

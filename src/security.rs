@@ -283,12 +283,13 @@ fn redaction_rules() -> &'static [RedactionRule] {
             (r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "[REDACTED_GH_PAT]"),
             (r"\bya29\.[A-Za-z0-9\-._]{20,}\b", "[REDACTED_OAUTH_TOKEN]"),
             (r"\bsk-[A-Za-z0-9\-_]{20,}\b", "[REDACTED_API_KEY]"),
+            (r"\bhf_[A-Za-z0-9]{16,}\b", "[REDACTED_HF_TOKEN]"),
             (
-                r#"(?i)("(?:access_token|refresh_token|client_secret|api_key|password|authorization)"\s*:\s*")[^"]*(")"#,
+                r#"(?i)("(?:access_token|refresh_token|client_secret|api_key|password|authorization|hf_token|openai_api_key)"\s*:\s*")[^"]*(")"#,
                 "${1}[REDACTED]${2}",
             ),
             (
-                r"(?i)\b(access_token|refresh_token|client_secret|api_key|password)=([^\s&]+)",
+                r"(?i)\b(access_token|refresh_token|client_secret|api_key|password|hf_token|openai_api_key)=([^\s&]+)",
                 "${1}=[REDACTED]",
             ),
         ];
@@ -432,12 +433,16 @@ mod tests {
             "Authorization: Bearer ya29.a0AfH6SMBx1234567890abcdef ",
             "ghp_1234567890abcdefghij1234567890 ",
             "github_pat_11ABCDEFG_0123456789abcdefghij ",
+            "hf_AbCdEfGhIjKlMnOpQrStUvWxYz ",
+            "HF_TOKEN=secret_hf_val ",
             r#"{"access_token":"secret_val","ok":"yes"}"#
         );
         let redacted = redact_secrets(raw);
         assert!(!redacted.contains("ya29.a0AfH6SMBx1234567890abcdef"));
         assert!(!redacted.contains("ghp_1234567890abcdefghij1234567890"));
         assert!(!redacted.contains("github_pat_11ABCDEFG_0123456789abcdefghij"));
+        assert!(!redacted.contains("hf_AbCdEfGhIjKlMnOpQrStUvWxYz"));
+        assert!(!redacted.contains("secret_hf_val"));
         assert!(!redacted.contains("secret_val"));
         assert!(redacted.contains(r#""ok":"yes""#));
     }

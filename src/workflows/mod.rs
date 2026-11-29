@@ -145,13 +145,30 @@ fn expand_tilde(path: &Path) -> PathBuf {
 
 fn load_manifest_file(path: &Path) -> Option<WorkflowManifest> {
     let raw = fs::read_to_string(path).ok()?;
-    let manifest: WorkflowManifest = toml::from_str(&raw).ok()?;
-    manifest.validate().ok().map(|()| manifest)
+    let mut manifest: WorkflowManifest = toml::from_str(&raw).ok()?;
+    manifest.validate().ok()?;
+    if manifest.local_script.is_relative() && !manifest.local_script.exists() {
+        let mut cursor = path.parent();
+        for _ in 0..3 {
+            let Some(ancestor) = cursor else {
+                break;
+            };
+            let candidate = ancestor.join(&manifest.local_script);
+            if candidate.exists() {
+                manifest.local_script = candidate;
+                manifest.validate().ok()?;
+                break;
+            }
+            cursor = ancestor.parent();
+        }
+    }
+    Some(manifest)
 }
 
 /// Discovers valid `*.toml` or `<subdir>/workflow*.toml` workflow manifests under `dirs`.
 pub fn discover_workflows(dirs: &[PathBuf]) -> Vec<WorkflowManifest> {
     let mut found = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     for dir in dirs.iter().map(|d| expand_tilde(d)) {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -159,7 +176,9 @@ pub fn discover_workflows(dirs: &[PathBuf]) -> Vec<WorkflowManifest> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                if let Some(m) = load_manifest_file(&path) {
+                if let Some(m) = load_manifest_file(&path)
+                    && seen_ids.insert(m.id.clone())
+                {
                     found.push(m);
                 }
             } else if path.is_dir()
@@ -172,6 +191,7 @@ pub fn discover_workflows(dirs: &[PathBuf]) -> Vec<WorkflowManifest> {
                         && name.starts_with("workflow")
                         && name.ends_with(".toml")
                         && let Some(m) = load_manifest_file(&sp)
+                        && seen_ids.insert(m.id.clone())
                     {
                         found.push(m);
                     }
@@ -312,5 +332,37 @@ mod tests {
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].id, "my-custom-job");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_workflows_deduplicates_and_resolves_relative_local_script() {
+        let root = std::env::temp_dir().join("colab_tui_wf_rel_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let ws_dir = root.join("workspaces");
+        let sub_dir = ws_dir.join("task");
+        let py_dir = root.join("python");
+        std::fs::create_dir_all(&sub_dir).expect("create sub_dir");
+        std::fs::create_dir_all(&py_dir).expect("create py_dir");
+        std::fs::write(py_dir.join("run.py"), "print('ok')\n").expect("write run.py");
+
+        let wf_toml = r#"
+id = "rel-test-wf"
+name = "Relative Script Test"
+gpu = "cpu"
+local_script = "python/run.py"
+remote_script = "/content/run.py"
+"#;
+        std::fs::write(sub_dir.join("workflow.toml"), wf_toml).expect("write workflow.toml");
+
+        let discovered = discover_workflows(&[ws_dir.clone(), ws_dir]);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "rel-test-wf");
+        assert!(
+            discovered[0]
+                .local_script
+                .ends_with(Path::new("python").join("run.py"))
+        );
+        assert!(discovered[0].local_script.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

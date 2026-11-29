@@ -41,6 +41,9 @@ pub enum ConfigError {
     #[error("invalid idle_timeout_mins {0}: must be in 1..=120")]
     InvalidIdleTimeout(u64),
 
+    #[error("invalid profile_name '{0}': must be 1..=32 ASCII chars")]
+    InvalidProfileName(String),
+
     #[error(transparent)]
     Security(#[from] SecurityError),
 }
@@ -71,6 +74,8 @@ impl GpuTier {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub profile_name: String,
+    pub show_splash_on_start: bool,
     pub theme_accent: String,
     pub default_gpu: GpuTier,
     pub high_mem: bool,
@@ -79,11 +84,14 @@ pub struct AppConfig {
     pub workspace_dirs: Vec<PathBuf>,
     pub allowed_https_hosts: Vec<String>,
     pub colab_bin: Option<PathBuf>,
+    pub openai_base_url: Option<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            profile_name: "default".to_owned(),
+            show_splash_on_start: true,
             theme_accent: "#1793D1".to_owned(),
             default_gpu: GpuTier::T4,
             high_mem: false,
@@ -95,12 +103,22 @@ impl Default for AppConfig {
             ],
             allowed_https_hosts: vec!["api.github.com".to_owned()],
             colab_bin: None,
+            openai_base_url: None,
         }
     }
 }
 
 impl AppConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        let trimmed_profile = self.profile_name.trim();
+        if trimmed_profile.is_empty()
+            || trimmed_profile.len() > 32
+            || !trimmed_profile
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        {
+            return Err(ConfigError::InvalidProfileName(self.profile_name.clone()));
+        }
         if !is_valid_hex_color(&self.theme_accent) {
             return Err(ConfigError::InvalidThemeAccent(self.theme_accent.clone()));
         }
@@ -250,23 +268,138 @@ pub fn resolve_colab_binary(configured: Option<&Path>) -> PathBuf {
     PathBuf::from(bin_name)
 }
 
-/// Runtime secrets loaded exclusively from environment variables.
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct StoredSecrets {
+    openai_api_key: Option<String>,
+    hf_token: Option<String>,
+}
+
+/// Runtime secrets loaded from `~/.config/colab-tui/secrets.toml` and environment variables.
 /// Never printed in logs or debug output.
 #[derive(Clone, Default)]
 pub struct RuntimeSecrets {
     github_token: Option<String>,
+    openai_api_key: Option<String>,
+    hf_token: Option<String>,
 }
 
 impl RuntimeSecrets {
+    pub fn user_secrets_path() -> PathBuf {
+        let mut p = AppConfig::user_config_path();
+        p.set_file_name("secrets.toml");
+        p
+    }
+
     pub fn from_env() -> Self {
-        let github_token = std::env::var("GITHUB_TOKEN")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        Self { github_token }
+        let env_opt = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            github_token: env_opt("GITHUB_TOKEN"),
+            openai_api_key: env_opt("OPENAI_API_KEY"),
+            hf_token: env_opt("HF_TOKEN"),
+        }
+    }
+
+    pub fn load_with_env() -> Self {
+        Self::load_from_path_with_env(&Self::user_secrets_path())
+    }
+
+    pub fn load_from_path_with_env(path: &Path) -> Self {
+        let mut secrets = Self::default();
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(stored) = toml::from_str::<StoredSecrets>(&raw)
+        {
+            secrets.openai_api_key = stored
+                .openai_api_key
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            secrets.hf_token = stored
+                .hf_token
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+        }
+        let env_secrets = Self::from_env();
+        if env_secrets.github_token.is_some() {
+            secrets.github_token = env_secrets.github_token;
+        }
+        if env_secrets.openai_api_key.is_some() {
+            secrets.openai_api_key = env_secrets.openai_api_key;
+        }
+        if env_secrets.hf_token.is_some() {
+            secrets.hf_token = env_secrets.hf_token;
+        }
+        secrets
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
+                path: path.display().to_string(),
+                source,
+            })?;
+        }
+        let stored = StoredSecrets {
+            openai_api_key: self.openai_api_key.clone(),
+            hf_token: self.hf_token.clone(),
+        };
+        let content = toml::to_string_pretty(&stored)?;
+        fs::write(path, content).map_err(|source| ConfigError::WriteFailed {
+            path: path.display().to_string(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 
     pub fn github_token(&self) -> Option<&str> {
         self.github_token.as_deref()
+    }
+
+    pub fn openai_api_key(&self) -> Option<&str> {
+        self.openai_api_key.as_deref()
+    }
+
+    pub fn hf_token(&self) -> Option<&str> {
+        self.hf_token.as_deref()
+    }
+
+    pub fn set_openai_api_key(&mut self, value: Option<String>) {
+        self.openai_api_key = value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    }
+
+    pub fn set_hf_token(&mut self, value: Option<String>) {
+        self.hf_token = value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    }
+
+    pub fn mask_secret(val: Option<&str>) -> String {
+        let Some(clean) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+            return "Not set (optional)".to_owned();
+        };
+        let char_count = clean.chars().count();
+        if char_count >= 4 {
+            let tail: String = clean
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("Set (••••{tail})")
+        } else {
+            "Set (••••)".to_owned()
+        }
     }
 }
 
@@ -277,6 +410,11 @@ impl fmt::Debug for RuntimeSecrets {
                 "github_token",
                 &self.github_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field(
+                "openai_api_key",
+                &self.openai_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("hf_token", &self.hf_token.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -342,6 +480,8 @@ mod tests {
         let dir = std::env::temp_dir().join("colab_tui_cfg_test");
         let path = dir.join("config.toml");
         let cfg = AppConfig {
+            profile_name: "gpu-profile".to_owned(),
+            show_splash_on_start: false,
             theme_accent: "#3FB950".to_owned(),
             idle_timeout_mins: 30,
             ..AppConfig::default()
@@ -349,8 +489,38 @@ mod tests {
         cfg.save_to_path(&path).expect("save should succeed");
 
         let reloaded = AppConfig::load_from_path(&path).expect("reload should succeed");
+        assert_eq!(reloaded.profile_name, "gpu-profile");
+        assert!(!reloaded.show_splash_on_start);
         assert_eq!(reloaded.theme_accent, "#3FB950");
         assert_eq!(reloaded.idle_timeout_mins, 30);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_toml_without_profile_fields_uses_defaults() {
+        let cfg: AppConfig = toml::from_str("theme_accent = \"#F4978E\"\n").expect("parse");
+        cfg.validate().expect("valid");
+        assert_eq!(cfg.profile_name, "default");
+        assert!(cfg.show_splash_on_start);
+    }
+
+    #[test]
+    fn runtime_secrets_save_load_and_mask_round_trip() {
+        let dir = std::env::temp_dir().join("colab_tui_secrets_test");
+        let path = dir.join("secrets.toml");
+        let mut secrets = RuntimeSecrets::default();
+        secrets.set_openai_api_key(Some("sk-test1234567890abcd".to_owned()));
+        secrets.set_hf_token(Some("hf_testtoken987654321".to_owned()));
+        secrets.save_to_path(&path).expect("save secrets");
+
+        let loaded = RuntimeSecrets::load_from_path_with_env(&path);
+        assert_eq!(loaded.openai_api_key(), Some("sk-test1234567890abcd"));
+        assert_eq!(loaded.hf_token(), Some("hf_testtoken987654321"));
+        assert_eq!(
+            RuntimeSecrets::mask_secret(loaded.openai_api_key()),
+            "Set (••••abcd)"
+        );
+        assert_eq!(RuntimeSecrets::mask_secret(None), "Not set (optional)");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

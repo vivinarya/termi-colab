@@ -10,6 +10,7 @@ $StartMenuShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Progra
 $DesktopShortcut = Join-Path $env:USERPROFILE "Desktop\colab-tui.lnk"
 $RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\colab-tui"
 $ConfigDir = Join-Path $env:USERPROFILE ".config\colab-tui"
+$WtFragmentDir = Join-Path $env:LOCALAPPDATA "Microsoft\Windows Terminal\Fragments\colab-tui"
 
 foreach ($Shortcut in @($StartMenuShortcut, $DesktopShortcut)) {
     if (Test-Path $Shortcut) {
@@ -31,6 +32,10 @@ if (Test-Path $RegPath) {
 
 if (Test-Path $InstallDir) {
     Remove-Item -Path $InstallDir -Recurse -Force
+}
+
+if (Test-Path $WtFragmentDir) {
+    Remove-Item -Path $WtFragmentDir -Recurse -Force
 }
 
 if ($PurgeConfig -and (Test-Path $ConfigDir)) {
