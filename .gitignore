@@ -2,8 +2,8 @@
 workspaces/
 braess/
 *braess*
-assistant/
-agents/
+/assistant/
+/agents/
 python/
 instructions_plan/
 hotpot_*.json

@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod assistant;
 pub mod metrics;
 pub mod topbar;
 pub mod workflows;
@@ -50,32 +51,11 @@ pub fn render(frame: &mut Frame, state: &AppState) {
     match state.active_view {
         ActiveView::Workstation => workstation::render(frame, chunks[1], state, accent),
         ActiveView::Workflows => workflows::render(frame, chunks[1], state, accent),
-        ActiveView::Assistant => render_placeholder_view(
-            frame,
-            chunks[1],
-            accent,
-            "[F3] Custom LLM Agents",
-            "Load OpenAI-compatible SSE agent profiles from ./workspaces/agents/*.toml (Phase 4).",
-        ),
+        ActiveView::Assistant => assistant::render(frame, chunks[1], state, accent),
         ActiveView::Metrics => metrics::render(frame, chunks[1], state, accent),
     }
 
     render_footer(frame, chunks[2], state, accent);
-}
-
-fn render_placeholder_view(
-    frame: &mut Frame,
-    area: Rect,
-    accent: Color,
-    title: &str,
-    message: &str,
-) {
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
-    let widget = Paragraph::new(message).block(block);
-    frame.render_widget(widget, area);
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, accent: Color) {
@@ -102,6 +82,10 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, accent: Color)
         ),
         InputMode::CustomTunnelPort => format!(
             " Forward 127.0.0.1:<port>: {}_  [Enter] Toggle  [Esc] Cancel",
+            state.input_buffer
+        ),
+        InputMode::AgentPrompt => format!(
+            " Agent prompt: {}_  [Enter] Send  [Esc] Cancel",
             state.input_buffer
         ),
     };
@@ -226,5 +210,29 @@ mod tests {
         assert!(text.contains("Generic GPU Benchmark"));
         assert!(text.contains("50 / 200"));
         assert!(text.contains("2.45"));
+    }
+
+    #[test]
+    fn assistant_view_renders_agents_transcript_and_approval_modal() {
+        let mut state = AppState::new(AppConfig::default());
+        state.active_view = ActiveView::Assistant;
+        let raw = std::fs::read_to_string("examples/agents.example.toml").expect("example");
+        let ws: crate::assistant::AgentWorkspaceManifest = toml::from_str(&raw).expect("toml");
+        state.agent_workspaces = vec![ws];
+        state.agent_transcript = vec!["[planner]: Ready.".to_owned()];
+        state
+            .approval_gate
+            .request(crate::assistant::guardrails::ProposedExternalAction {
+                target: "messages".to_owned(),
+                summary: "Send draft".to_owned(),
+                payload: "Hi".to_owned(),
+            });
+        let backend = TestBackend::new(120, 35);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| render(f, &state)).expect("draw");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Task Planner"));
+        assert!(text.contains("Manual Approval Required"));
+        assert!(text.contains("Send draft"));
     }
 }

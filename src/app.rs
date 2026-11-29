@@ -4,6 +4,8 @@ use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
+use crate::assistant::guardrails::{ApprovalGate, ProposedExternalAction, TurnBudget};
+use crate::assistant::{AgentWorkspaceManifest, discover_agent_workspaces};
 use crate::colab::parser::{
     GpuMetrics, SessionInfo, UsageTelemetry, VmStats, detect_orphan_sessions,
 };
@@ -44,6 +46,7 @@ pub enum InputMode {
     UploadLocalPath,
     DownloadRemotePath,
     CustomTunnelPort,
+    AgentPrompt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +91,13 @@ pub enum AppCommand {
         manifest: WorkflowManifest,
         selected_options: Vec<usize>,
     },
+    SendAgentPrompt {
+        endpoint_url: String,
+        model: String,
+        agent_id: String,
+        system_prompt: String,
+        user_prompt: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +110,9 @@ pub enum AppEvent {
     SessionStopped(String),
     TunnelsUpdated(Vec<u16>),
     WorkflowProgress(WorkflowProgressEvent),
+    AgentToken(String),
+    AgentStreamDone,
+    AgentProposedAction(ProposedExternalAction),
     LogLine(String),
     ErrorMessage(String),
 }
@@ -126,6 +139,11 @@ pub struct AppState {
     pub selected_option_group_idx: usize,
     pub workflow_option_indices: Vec<usize>,
     pub workflow_progress: ProgressTracker,
+    pub agent_workspaces: Vec<AgentWorkspaceManifest>,
+    pub selected_agent_idx: usize,
+    pub agent_turn_budget: TurnBudget,
+    pub agent_transcript: Vec<String>,
+    pub approval_gate: ApprovalGate,
     pub logs: Vec<String>,
     pub log_filter: String,
     pub log_scroll: usize,
@@ -150,6 +168,9 @@ impl AppState {
             .first()
             .map(WorkflowManifest::default_selected_options)
             .unwrap_or_default();
+        let agent_workspaces =
+            discover_agent_workspaces(&config.workspace_dirs, &config.allowed_https_hosts);
+        let max_turns = agent_workspaces.first().map_or(6, |ws| ws.max_turns);
         Self {
             config,
             active_view: ActiveView::Workstation,
@@ -177,6 +198,11 @@ impl AppState {
             selected_option_group_idx: 0,
             workflow_option_indices,
             workflow_progress: ProgressTracker::default(),
+            agent_workspaces,
+            selected_agent_idx: 0,
+            agent_turn_budget: TurnBudget::new(max_turns),
+            agent_transcript: Vec::new(),
+            approval_gate: ApprovalGate::Idle,
             logs: Vec::new(),
             log_filter: String::new(),
             log_scroll: 0,
@@ -321,6 +347,27 @@ impl AppState {
                         Vec::new()
                     }
                 }
+            }
+            InputMode::AgentPrompt => {
+                let Some(ws) = self.agent_workspaces.first() else {
+                    return Vec::new();
+                };
+                let Some(agent) = ws.agents.get(self.selected_agent_idx) else {
+                    return Vec::new();
+                };
+                if let Err(e) = self.agent_turn_budget.consume() {
+                    self.status_banner = e.to_string();
+                    return Vec::new();
+                }
+                self.agent_transcript.push(format!("[you]: {value}"));
+                self.agent_transcript.push(format!("[{}]: ", agent.id));
+                vec![AppCommand::SendAgentPrompt {
+                    endpoint_url: ws.endpoint_url.clone(),
+                    model: ws.model.clone(),
+                    agent_id: agent.id.clone(),
+                    system_prompt: agent.system_prompt.clone(),
+                    user_prompt: value,
+                }]
             }
         }
     }
@@ -479,6 +526,35 @@ impl AppState {
                     ]
                 })
                 .unwrap_or_default(),
+            (ActiveView::Assistant, KeyCode::Char('i')) => {
+                self.input_mode = InputMode::AgentPrompt;
+                Vec::new()
+            }
+            (ActiveView::Assistant, KeyCode::Char('b')) => self
+                .agent_workspaces
+                .first()
+                .map(|ws| {
+                    vec![AppCommand::ProvisionSession {
+                        gpu: ws.gpu,
+                        high_mem: false,
+                    }]
+                })
+                .unwrap_or_default(),
+            (ActiveView::Assistant, KeyCode::Char('y')) => {
+                if let Some(action) = self.approval_gate.approve() {
+                    self.agent_transcript.push(format!(
+                        "[APPROVED]: {} -> {}",
+                        action.target, action.summary
+                    ));
+                }
+                Vec::new()
+            }
+            (ActiveView::Assistant, KeyCode::Char('n')) => {
+                self.approval_gate.reject();
+                self.agent_transcript
+                    .push("[REJECTED]: Outgoing action cancelled.".to_owned());
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -526,6 +602,13 @@ impl AppState {
             ActiveView::Metrics if self.selected_session_idx + 1 < self.sessions.len() => {
                 self.selected_session_idx += 1;
             }
+            ActiveView::Assistant => {
+                if let Some(ws) = self.agent_workspaces.first()
+                    && self.selected_agent_idx + 1 < ws.agents.len()
+                {
+                    self.selected_agent_idx += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -546,10 +629,12 @@ impl AppState {
                         .unwrap_or_default();
                 }
             }
+            ActiveView::Assistant => {
+                self.selected_agent_idx = self.selected_agent_idx.saturating_sub(1);
+            }
             ActiveView::Metrics => {
                 self.selected_session_idx = self.selected_session_idx.saturating_sub(1);
             }
-            _ => {}
         }
     }
 
@@ -603,6 +688,21 @@ impl AppState {
             AppEvent::WorkflowProgress(ev) => {
                 self.watchdog.record_activity(now);
                 self.workflow_progress.update(ev);
+            }
+            AppEvent::AgentToken(tok) => {
+                self.watchdog.record_activity(now);
+                if let Some(last) = self.agent_transcript.last_mut() {
+                    last.push_str(&redact_secrets(&tok));
+                } else {
+                    self.agent_transcript.push(redact_secrets(&tok));
+                }
+            }
+            AppEvent::AgentStreamDone => {
+                self.watchdog.record_activity(now);
+            }
+            AppEvent::AgentProposedAction(action) => {
+                self.watchdog.record_activity(now);
+                self.approval_gate.request(action);
             }
             AppEvent::LogLine(line) => {
                 self.watchdog.record_activity(now);

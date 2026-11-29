@@ -25,6 +25,16 @@ use colab_tui::security::init_redacting_tracing;
 use colab_tui::ui;
 use colab_tui::watchdog::{ActiveSessionTracker, install_panic_stop_hook};
 
+#[derive(Clone)]
+struct WorkerCtx {
+    runner: Arc<RealColabRunner>,
+    tunnels: Arc<Mutex<TunnelManager>>,
+    colab_bin: PathBuf,
+    tracker: ActiveSessionTracker,
+    allowed_https_hosts: Vec<String>,
+    tx: mpsc::UnboundedSender<AppEvent>,
+}
+
 fn main() -> Result<()> {
     init_redacting_tracing();
     let cfg = AppConfig::load_default()?;
@@ -36,17 +46,17 @@ fn main() -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
     let runner = Arc::new(RealColabRunner::new(colab_bin.clone()));
     let tunnels = Arc::new(Mutex::new(TunnelManager::new()));
+    let ctx = WorkerCtx {
+        runner: runner.clone(),
+        tunnels: tunnels.clone(),
+        colab_bin: colab_bin.clone(),
+        tracker: tracker.clone(),
+        allowed_https_hosts: cfg.allowed_https_hosts.clone(),
+        tx,
+    };
 
     let mut state = AppState::new(cfg);
-    spawn_command(
-        rt.handle(),
-        AppCommand::RefreshTelemetry,
-        runner.clone(),
-        tunnels.clone(),
-        colab_bin.clone(),
-        tracker.clone(),
-        tx.clone(),
-    );
+    spawn_command(rt.handle(), AppCommand::RefreshTelemetry, &ctx);
 
     let res: std::io::Result<()> = ratatui::run(|terminal| {
         let mut last_poll = Instant::now();
@@ -59,37 +69,13 @@ fn main() -> Result<()> {
             if let Some(session) = state.watchdog.should_shutdown(now).map(str::to_owned) {
                 state.push_log(&format!("Idle watchdog expired; stopping '{session}'..."));
                 state.should_quit = true;
-                spawn_command(
-                    rt.handle(),
-                    AppCommand::CloseAllTunnels,
-                    runner.clone(),
-                    tunnels.clone(),
-                    colab_bin.clone(),
-                    tracker.clone(),
-                    tx.clone(),
-                );
-                spawn_command(
-                    rt.handle(),
-                    AppCommand::StopSession { session },
-                    runner.clone(),
-                    tunnels.clone(),
-                    colab_bin.clone(),
-                    tracker.clone(),
-                    tx.clone(),
-                );
+                spawn_command(rt.handle(), AppCommand::CloseAllTunnels, &ctx);
+                spawn_command(rt.handle(), AppCommand::StopSession { session }, &ctx);
             }
 
             if last_poll.elapsed() >= Duration::from_secs(15) {
                 last_poll = Instant::now();
-                spawn_command(
-                    rt.handle(),
-                    AppCommand::RefreshTelemetry,
-                    runner.clone(),
-                    tunnels.clone(),
-                    colab_bin.clone(),
-                    tracker.clone(),
-                    tx.clone(),
-                );
+                spawn_command(rt.handle(), AppCommand::RefreshTelemetry, &ctx);
             }
 
             terminal.draw(|frame| ui::render(frame, &state))?;
@@ -112,15 +98,7 @@ fn main() -> Result<()> {
                     if let AppCommand::OpenInteractiveSsh { session } = cmd {
                         run_interactive_ssh(terminal, &colab_bin, &session, &mut state);
                     } else {
-                        spawn_command(
-                            rt.handle(),
-                            cmd,
-                            runner.clone(),
-                            tunnels.clone(),
-                            colab_bin.clone(),
-                            tracker.clone(),
-                            tx.clone(),
-                        );
+                        spawn_command(rt.handle(), cmd, &ctx);
                     }
                 }
             }
@@ -168,15 +146,15 @@ fn run_interactive_ssh(
     }
 }
 
-fn spawn_command(
-    handle: &tokio::runtime::Handle,
-    cmd: AppCommand,
-    runner: Arc<RealColabRunner>,
-    tunnels: Arc<Mutex<TunnelManager>>,
-    colab_bin: PathBuf,
-    tracker: ActiveSessionTracker,
-    tx: mpsc::UnboundedSender<AppEvent>,
-) {
+fn spawn_command(handle: &tokio::runtime::Handle, cmd: AppCommand, ctx: &WorkerCtx) {
+    let WorkerCtx {
+        runner,
+        tunnels,
+        colab_bin,
+        tracker,
+        allowed_https_hosts,
+        tx,
+    } = ctx.clone();
     handle.spawn(async move {
         match cmd {
             AppCommand::RefreshTelemetry => {
@@ -397,6 +375,49 @@ fn spawn_command(
                     Err(e) => {
                         let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
                     }
+                }
+            }
+            AppCommand::SendAgentPrompt {
+                endpoint_url,
+                model,
+                agent_id: _,
+                system_prompt,
+                user_prompt,
+            } => {
+                let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
+                let forward_tx = tx.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = sse_rx.recv().await {
+                        match ev {
+                            colab_tui::assistant::sse::SseEvent::Token(t) => {
+                                let _ = forward_tx.send(AppEvent::AgentToken(t));
+                            }
+                            colab_tui::assistant::sse::SseEvent::Done => {
+                                let _ = forward_tx.send(AppEvent::AgentStreamDone);
+                            }
+                        }
+                    }
+                });
+                let messages = vec![
+                    colab_tui::assistant::sse::ChatMessage {
+                        role: "system".to_owned(),
+                        content: system_prompt,
+                    },
+                    colab_tui::assistant::sse::ChatMessage {
+                        role: "user".to_owned(),
+                        content: user_prompt,
+                    },
+                ];
+                if let Err(e) = colab_tui::assistant::sse::stream_chat_completion(
+                    &endpoint_url,
+                    &allowed_https_hosts,
+                    &model,
+                    &messages,
+                    sse_tx,
+                )
+                .await
+                {
+                    let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
                 }
             }
             AppCommand::OpenInteractiveSsh { .. } => {}

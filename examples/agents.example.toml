@@ -1,0 +1,22 @@
+# Generic [F3] Custom LLM Agents Template
+# Copy to ./workspaces/agents/<name>.toml or ~/.config/colab-tui/workspaces/agents/<name>.toml
+
+id = "local-assistant"
+name = "Local vLLM Assistant"
+gpu = "l4"
+model = "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ"
+drive_model_cache = "/content/drive/MyDrive/models"
+endpoint_url = "http://127.0.0.1:8000/v1/chat/completions"
+max_turns = 6
+
+[[agents]]
+id = "planner"
+name = "Task Planner"
+system_prompt = "You break user goals into concise, structured steps."
+requires_manual_approval = false
+
+[[agents]]
+id = "sender"
+name = "External Action Agent"
+system_prompt = "Draft external messages as structured JSON for user approval."
+requires_manual_approval = true
